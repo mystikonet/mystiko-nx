@@ -160,7 +160,7 @@ async fn route_inner(
     }
     if method == "PUT" && host.starts_with("dragons") && path == "/v2/penne_id" {
         return HttpResponse::Ok()
-            .json(json!({"id":format!("nxd{}",Uuid::new_v4()),"password":rand_b64(24)}));
+            .json(json!({"id":format!("p{}",Uuid::new_v4().simple()),"password":rand_b64(24)}));
     }
     if method == "POST"
         && host.starts_with("dragons")

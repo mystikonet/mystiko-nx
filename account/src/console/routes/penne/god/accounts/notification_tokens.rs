@@ -44,7 +44,8 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             ));
         };
         if fields
-            .get("penne_id")
+            .get("id")
+            .or_else(|| fields.get("penne_id"))
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
             || fields

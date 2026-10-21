@@ -66,6 +66,13 @@ pub struct ConsoleState {
     redirect_uris: Vec<String>,
     dauth_public_key: Option<Arc<RsaPublicKey>>,
     npns_token: String,
+    presence_events: tokio::sync::broadcast::Sender<PresenceEvent>,
+}
+
+#[derive(Clone)]
+struct PresenceEvent {
+    user_id: String,
+    presence: Value,
 }
 
 #[derive(Clone, FromRow)]
@@ -148,6 +155,7 @@ impl ConsoleState {
                 .collect(),
             dauth_public_key,
             npns_token: format!("0009{}", hex::encode(&token_hash[..16])),
+            presence_events: tokio::sync::broadcast::channel(128).0,
         })
     }
 
@@ -533,7 +541,7 @@ fn user_object(identity: &Identity, did: &str) -> Value {
         "deviceAccounts":[{"id":did}],
         "links":{"nintendoAccount":{"id":identity.na_id,"createdAt":now,"updatedAt":now},"friendCode":{"id":switch_friend_code(&identity.friend_code),"regenerable":true,"createdAt":now,"updatedAt":now}},
         "permissions":{"personalAnalytics":true,"personalNotification":true,"friendRequestReception":true,"friends":"EVERYONE","presence":"FRIENDS"},
-        "extras":{"self":{"nxAccount":identity.nx_account,"playLog":identity.play_log,"mii":identity.mii},"friends":{"playLog":"","isChatInvitable":true,"isChatActivated":true},"favoriteFriends":{},"foaf":{},"everyone":{}},
+        "extras":{"self":{"nxAccount":identity.nx_account,"playLog":identity.play_log,"mii":identity.mii},"friends":{"playLog":identity.play_log,"isChatInvitable":true,"isChatActivated":true},"favoriteFriends":{},"foaf":{},"everyone":{"playLog":identity.play_log}},
         "nicknameUpdatedAt":now,"friendsUpdatedAt":now,"createdAt":now,"updatedAt":now,"deleted":false
     });
     if let Some(updated_at) = identity.avatar_updated_at {
@@ -726,12 +734,15 @@ fn friend_object(
     other: &Identity,
     created_at: DateTime<Utc>,
     favorite: bool,
+    presence: Option<Value>,
 ) -> Value {
     let mut friend = user_object(other, &other.baas_user_id);
-    friend["presence"] = json!({
-        "state":"OFFLINE",
-        "extras":{"self":{},"favoriteFriends":{},"friends":{},"foaf":{},"everyone":{}},
-        "updatedAt":created_at.timestamp(),"logoutAt":0
+    friend["presence"] = presence.unwrap_or_else(|| {
+        json!({
+            "state":"OFFLINE",
+            "extras":{"self":{},"favoriteFriends":{},"friends":{},"foaf":{},"everyone":{}},
+            "updatedAt":created_at.timestamp(),"logoutAt":0
+        })
     });
     let etag = hex::encode(
         &Sha256::digest(format!("{}|{}", caller.baas_user_id, other.baas_user_id).as_bytes())[..8],
@@ -744,6 +755,46 @@ fn friend_object(
         "channels":{"FRIEND_CODE":{"authorizedAt":created_at.timestamp()}},
         "isFavorite":favorite,"friendNote":""
     })
+}
+
+async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<Value>> {
+    let row: Option<(String, Value, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT state, extras, updated_at, logout_at FROM console_presence WHERE baas_user_id = $1 AND expires_at > now()",
+    )
+    .bind(&other.baas_user_id)
+    .fetch_optional(db)
+    .await?;
+    if let Some((state, extras, updated_at, logout_at)) = row {
+        return Ok(Some(json!({
+            "state":state,"extras":extras,"pf":1,
+            "updatedAt":updated_at.timestamp(),
+            "logoutAt":logout_at.map(|value| value.timestamp()).unwrap_or(0)
+        })));
+    }
+    let desktop: Option<(i32, String, Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT status, app_id, app_field, updated_at FROM desktop_presence WHERE pid = $1 AND expires_at > now() AND status > 0",
+    )
+    .bind(other.pid)
+    .fetch_optional(db)
+    .await?;
+    let Some((_, app_id, app_field, updated_at)) = desktop else {
+        return Ok(None);
+    };
+    let app_field = String::from_utf8(app_field).unwrap_or_else(|_| "{}".to_owned());
+    let app_id = app_id.to_ascii_lowercase();
+    // stupid check but idk how group IDs work
+    let group_id = if app_id == "0100f8f0000a2000" {
+        "01003c700009c000"
+    } else {
+        app_id.as_str()
+    };
+    Ok(Some(json!({
+        "state":"ONLINE", "pf":1,"updatedAt":updated_at.timestamp(),"logoutAt":0,
+        "extras":{"self":{},"favoriteFriends":{},"friends":{
+            "appInfo:appId":app_id,"appInfo:acdIndex":0,
+            "appInfo:presenceGroupId":group_id,"appField":app_field
+        },"foaf":{},"everyone":{}}
+    })))
 }
 
 async fn friend_rows(db: &PgPool, pid: i64) -> sqlx::Result<Vec<(i64, DateTime<Utc>, bool)>> {

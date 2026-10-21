@@ -1,6 +1,6 @@
 use crate::console::*;
 
-pub(crate) async fn friends(db: &PgPool, caller: &Identity) -> HttpResponse {
+pub(crate) async fn friends(db: &PgPool, caller: &Identity, count: usize) -> HttpResponse {
     let pids = match friend_rows(db, caller.pid).await {
         Ok(value) => value,
         Err(err) => {
@@ -16,7 +16,24 @@ pub(crate) async fn friends(db: &PgPool, caller: &Identity) -> HttpResponse {
     let mut items = Vec::new();
     for (pid, created_at, favorite) in pids {
         match identity(db, pid).await {
-            Ok(Some(other)) => items.push(friend_object(caller, &other, created_at, favorite)),
+            Ok(Some(other)) => {
+                let presence = match friend_presence(db, &other).await {
+                    Ok(value) => value,
+                    Err(err) => {
+                        eprintln!(
+                            "console friend presence failed pid={} friend_pid={pid}: {err}",
+                            caller.pid
+                        );
+                        return json_error(
+                            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "friends unavailable",
+                        );
+                    }
+                };
+                items.push(friend_object(
+                    caller, &other, created_at, favorite, presence,
+                ));
+            }
             Ok(None) => {
                 eprintln!(
                     "console friend list omitted unavailable profile pid={} friend_pid={pid}",
@@ -41,7 +58,8 @@ pub(crate) async fn friends(db: &PgPool, caller: &Identity) -> HttpResponse {
         caller.baas_user_id,
         items.len()
     );
+    items.truncate(count);
     HttpResponse::Ok()
         .insert_header(("ETag", etag.clone()))
-        .json(json!({"items":items,"count":items.len(),"itemsPerPage":100,"etag":etag}))
+        .json(json!({"items":items,"count":count,"itemsPerPage":count,"etag":etag}))
 }

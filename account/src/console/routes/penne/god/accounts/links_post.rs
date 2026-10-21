@@ -98,8 +98,8 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "invalid device token",
             ));
         };
-        let stored = sqlx::query("INSERT INTO penne_links (account_id, baas_user_id, device_subject) VALUES ($1, $2, $3) ON CONFLICT (account_id) DO UPDATE SET baas_user_id = EXCLUDED.baas_user_id WHERE penne_links.baas_user_id = EXCLUDED.baas_user_id AND penne_links.device_subject = EXCLUDED.device_subject")
-            .bind(account_id).bind(user_id).bind(device_subject).execute(db).await;
+        let stored = sqlx::query("INSERT INTO penne_links (account_id, baas_user_id, device_subject, penne_id, password_hash) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (account_id) DO UPDATE SET baas_user_id = EXCLUDED.baas_user_id, penne_id = EXCLUDED.penne_id, password_hash = EXCLUDED.password_hash WHERE penne_links.baas_user_id = EXCLUDED.baas_user_id AND penne_links.device_subject = EXCLUDED.device_subject")
+            .bind(account_id).bind(user_id).bind(device_subject).bind(penne_id).bind(token_hash(password)).execute(db).await;
         match stored {
             Ok(result) if result.rows_affected() > 0 => {}
             Ok(_) => {

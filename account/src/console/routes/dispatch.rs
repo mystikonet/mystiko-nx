@@ -21,6 +21,9 @@ pub(crate) async fn route(
     if let Some(response) = super::five::invitations_inbox::try_route(&ctx).await {
         return response;
     }
+    if let Some(response) = super::tabiji::play_histories::try_route(&ctx).await {
+        return response;
+    }
     if let Some(response) = super::tabiji::play_statistics::try_route(&ctx).await {
         return response;
     }

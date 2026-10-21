@@ -84,5 +84,20 @@ pub(crate) async fn friend_detail(
             favorite = next;
         }
     }
-    HttpResponse::Ok().json(friend_object(caller, &other, created_at, favorite))
+    let presence = match friend_presence(db, &other).await {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!(
+                "console friend presence failed pid={} friend_pid={}: {err}",
+                caller.pid, other.pid
+            );
+            return json_error(
+                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "friend unavailable",
+            );
+        }
+    };
+    HttpResponse::Ok().json(friend_object(
+        caller, &other, created_at, favorite, presence,
+    ))
 }

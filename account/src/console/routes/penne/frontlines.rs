@@ -5,7 +5,8 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
     let path = ctx.path;
     let method = ctx.method;
     let now = Utc::now().timestamp();
-    let frontline = "fro-3.hac.lp1.penne.srv.nintendo.net";
+    // switch started crying with fro-3 for some reason
+    let frontline = "fro-4.hac.lp1.penne.srv.nintendo.net";
     if method == Method::GET && path == "/v1/frontlines" {
         return Some(HttpResponse::Ok().json(json!({
             "current_time":now,
