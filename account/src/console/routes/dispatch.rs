@@ -9,6 +9,18 @@ pub(crate) async fn route(
     body: web::Bytes,
 ) -> HttpResponse {
     let hostname = host(&request);
+    let penne_route = hostname.contains(".penne.") || request.path().contains("penne_id");
+    if penne_route {
+        eprintln!(
+            "penne-dispatch request host={:?} method={} path={:?} body_bytes={} authorization_present={} device_authorization_present={}",
+            hostname,
+            request.method(),
+            request.path(),
+            body.len(),
+            request.headers().contains_key("Authorization"),
+            request.headers().contains_key("X-DeviceAuthorization")
+        );
+    }
     let ctx = super::RouteContext {
         hostname: &hostname,
         path: request.path(),
@@ -87,6 +99,14 @@ pub(crate) async fn route(
     }
     if let Some(response) = super::penne::god::accounts::links_delete::try_route(&ctx).await {
         return response;
+    }
+    if penne_route {
+        eprintln!(
+            "penne-dispatch route missing host={:?} method={} path={:?}",
+            hostname,
+            request.method(),
+            request.path()
+        );
     }
     json_error(actix_web::http::StatusCode::NOT_FOUND, "route not found")
 }

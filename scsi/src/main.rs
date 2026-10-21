@@ -58,6 +58,7 @@ struct Component {
 #[derive(Deserialize)]
 struct JwtHeader {
     alg: String,
+    kid: Option<String>,
 }
 
 fn fail(status: actix_web::http::StatusCode, message: &'static str) -> HttpResponse {
@@ -132,6 +133,21 @@ fn bearer_subject(request: &HttpRequest, state: &State) -> Result<String, Box<Ht
     VerifyingKey::<Sha256>::new(state.public_key.clone())
         .verify(input.as_bytes(), &signature)
         .map_err(|_| {
+            let kid = header
+                .kid
+                .as_deref()
+                .filter(|value| {
+                    value.len() <= 64
+                        && value.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+                        })
+                })
+                .unwrap_or("unknown");
+            eprintln!(
+                "scsi storage token signature mismatch kid={} path={}; check MYSTIKO_SCSI_PUBLIC_KEY_FILE against the BAAS signing key",
+                kid,
+                request.path()
+            );
             Box::new(fail(
                 actix_web::http::StatusCode::UNAUTHORIZED,
                 "invalid token",

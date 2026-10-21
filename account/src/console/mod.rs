@@ -120,6 +120,11 @@ fn load_key(path: PathBuf) -> io::Result<RsaPrivateKey> {
 }
 
 impl ConsoleState {
+    pub(crate) fn broadcast_presence(&self, user_id: String, presence: Value) -> usize {
+        self.presence_events
+            .send(PresenceEvent { user_id, presence })
+            .unwrap_or(0)
+    }
 
     /// create a new ConsoleState
     pub fn new() -> io::Result<Self> {
@@ -757,6 +762,72 @@ fn friend_object(
     })
 }
 
+pub(crate) fn app_field_to_json(data: &[u8]) -> String {
+    let mut fields = serde_json::Map::new();
+    let mut values = data
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty());
+    while let (Some(key), Some(value)) = (values.next(), values.next()) {
+        let (Ok(key), Ok(value)) = (std::str::from_utf8(key), std::str::from_utf8(value)) else {
+            return "{}".to_owned();
+        };
+        fields.insert(key.to_owned(), json!(value));
+    }
+    Value::Object(fields).to_string()
+}
+
+pub(crate) fn app_field_from_json(data: &str) -> Vec<u8> {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(data) else {
+        return Vec::new();
+    };
+    let mut output = Vec::new();
+    for (key, value) in fields {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        if key.contains('\0') || value.contains('\0') {
+            continue;
+        }
+        output.extend_from_slice(key.as_bytes());
+        output.push(0);
+        output.extend_from_slice(value.as_bytes());
+        output.push(0);
+    }
+    output
+}
+
+pub(crate) fn desktop_presence_value(
+    status: i32,
+    app_id: &str,
+    app_field: &[u8],
+    updated_at: DateTime<Utc>,
+) -> Value {
+    let app_id = if status > 0 {
+        app_id.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let group_id = if app_id == "0100f8f0000a2000" {
+        "01003c700009c000"
+    } else {
+        app_id.as_str()
+    };
+    let friends = if app_id.is_empty() {
+        json!({})
+    } else {
+        json!({
+            "appInfo:appId":app_id,"appInfo:acdIndex":0,
+            "appInfo:presenceGroupId":group_id,"appField":app_field_to_json(app_field)
+        })
+    };
+    json!({
+        "state":if status > 0 { "ONLINE" } else { "OFFLINE" },
+        "pf":1,"updatedAt":updated_at.timestamp(),
+        "logoutAt":if status > 0 { 0 } else { updated_at.timestamp() },
+        "extras":{"self":{},"favoriteFriends":{},"friends":friends,"foaf":{},"everyone":{}}
+    })
+}
+
 async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<Value>> {
     let row: Option<(String, Value, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
         "SELECT state, extras, updated_at, logout_at FROM console_presence WHERE baas_user_id = $1 AND expires_at > now()",
@@ -764,37 +835,67 @@ async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<V
     .bind(&other.baas_user_id)
     .fetch_optional(db)
     .await?;
-    if let Some((state, extras, updated_at, logout_at)) = row {
-        return Ok(Some(json!({
-            "state":state,"extras":extras,"pf":1,
-            "updatedAt":updated_at.timestamp(),
-            "logoutAt":logout_at.map(|value| value.timestamp()).unwrap_or(0)
-        })));
-    }
     let desktop: Option<(i32, String, Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT status, app_id, app_field, updated_at FROM desktop_presence WHERE pid = $1 AND expires_at > now() AND status > 0",
+        "SELECT status, app_id, app_field, updated_at FROM desktop_presence WHERE pid = $1 AND expires_at > now()",
     )
     .bind(other.pid)
     .fetch_optional(db)
     .await?;
-    let Some((_, app_id, app_field, updated_at)) = desktop else {
-        return Ok(None);
-    };
-    let app_field = String::from_utf8(app_field).unwrap_or_else(|_| "{}".to_owned());
-    let app_id = app_id.to_ascii_lowercase();
-    // stupid check but idk how group IDs work
-    let group_id = if app_id == "0100f8f0000a2000" {
-        "01003c700009c000"
-    } else {
-        app_id.as_str()
-    };
-    Ok(Some(json!({
-        "state":"ONLINE", "pf":1,"updatedAt":updated_at.timestamp(),"logoutAt":0,
-        "extras":{"self":{},"favoriteFriends":{},"friends":{
-            "appInfo:appId":app_id,"appInfo:acdIndex":0,
-            "appInfo:presenceGroupId":group_id,"appField":app_field
-        },"foaf":{},"everyone":{}}
-    })))
+    match (row, desktop) {
+        (Some((_, _, updated_at, _)), Some((status, app_id, app_field, desktop_at)))
+            if desktop_at > updated_at =>
+        {
+            eprintln!(
+                "console-friend-presence resolved friend_pid={} user={} source=desktop status={} app_id={} updated_at={}",
+                other.pid,
+                other.baas_user_id,
+                status,
+                app_id,
+                desktop_at.timestamp()
+            );
+            Ok(Some(desktop_presence_value(
+                status, &app_id, &app_field, desktop_at,
+            )))
+        }
+        (Some((state, extras, updated_at, logout_at)), _) => {
+            eprintln!(
+                "console-friend-presence resolved friend_pid={} user={} source=penne state={} app_id={} updated_at={}",
+                other.pid,
+                other.baas_user_id,
+                state,
+                extras
+                    .pointer("/friends/appInfo:appId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                updated_at.timestamp()
+            );
+            Ok(Some(json!({
+                "state":state,"extras":extras,"pf":1,
+                "updatedAt":updated_at.timestamp(),
+                "logoutAt":logout_at.map(|value| value.timestamp()).unwrap_or(0)
+            })))
+        }
+        (None, Some((status, app_id, app_field, updated_at))) => {
+            eprintln!(
+                "console-friend-presence resolved friend_pid={} user={} source=desktop status={} app_id={} updated_at={}",
+                other.pid,
+                other.baas_user_id,
+                status,
+                app_id,
+                updated_at.timestamp()
+            );
+            Ok(Some(desktop_presence_value(
+                status, &app_id, &app_field, updated_at,
+            )))
+        }
+        (None, None) => {
+            eprintln!(
+                "console-friend-presence resolved friend_pid={} user={} source=none",
+                other.pid, other.baas_user_id
+            );
+            Ok(None)
+        }
+    }
 }
 
 async fn friend_rows(db: &PgPool, pid: i64) -> sqlx::Result<Vec<(i64, DateTime<Utc>, bool)>> {
