@@ -149,7 +149,7 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "invalid device token",
             ));
         };
-        let stored = sqlx::query("INSERT INTO penne_links (account_id, baas_user_id, device_subject, penne_id, password_hash) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (account_id) DO UPDATE SET baas_user_id = EXCLUDED.baas_user_id, penne_id = EXCLUDED.penne_id, password_hash = EXCLUDED.password_hash WHERE penne_links.baas_user_id = EXCLUDED.baas_user_id AND penne_links.device_subject = EXCLUDED.device_subject")
+        let stored = sqlx::query("INSERT INTO penne_links (account_id, baas_user_id, device_subject, penne_id, password_hash) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (account_id) DO UPDATE SET baas_user_id = EXCLUDED.baas_user_id, penne_id = EXCLUDED.penne_id, password_hash = EXCLUDED.password_hash WHERE penne_links.device_subject = EXCLUDED.device_subject")
             .bind(account_id).bind(user_id).bind(device_subject).bind(penne_id).bind(token_hash(password)).execute(db).await;
         match stored {
             Ok(result) if result.rows_affected() > 0 => {
@@ -159,6 +159,29 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 );
             }
             Ok(_) => {
+                let existing: sqlx::Result<Option<(String, String, Option<String>)>> = sqlx::query_as(
+                    "SELECT baas_user_id, device_subject, penne_id FROM penne_links WHERE account_id = $1",
+                )
+                .bind(account_id)
+                .fetch_optional(db)
+                .await;
+                match existing {
+                    Ok(Some((existing_user, existing_device, existing_penne))) => eprintln!(
+                        "penne-god links post conflict details account_id={} same_user={} same_device={} same_penne_id={}",
+                        account_id,
+                        existing_user == user_id,
+                        existing_device == device_subject,
+                        existing_penne.as_deref() == Some(penne_id)
+                    ),
+                    Ok(None) => eprintln!(
+                        "penne-god links post conflict details account_id={} reason=existing_link_missing",
+                        account_id
+                    ),
+                    Err(err) => eprintln!(
+                        "penne-god links post conflict lookup failed account_id={}: {err}",
+                        account_id
+                    ),
+                }
                 eprintln!(
                     "penne-god links post rejected account_id={} penne_id={} user={} reason=account_link_conflict",
                     account_id, penne_id, user_id

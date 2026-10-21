@@ -37,9 +37,9 @@ impl<'a> Message<'a> {
         let user_id = read_string(self.data, table_field(self.data, body, 1)?)?;
         let detail = follow(self.data, table_field(self.data, body, 2)?)?;
         let state = match read_u16(self.data, table_field(self.data, detail, 0)?)? {
-            3 => "INACTIVE",
+            3 => "PLAYING",
             2 => "ONLINE",
-            1 => "PLAYING",
+            1 => "INACTIVE",
             _ => return None,
         };
         let extras: Value =
@@ -97,7 +97,7 @@ struct Builder {
 
 impl Builder {
     fn new() -> Self {
-        Self { data: vec![0; 4] }
+        Self { data: vec![0; 8] }
     }
 
     fn align(&mut self, alignment: usize, remainder: usize) {
@@ -159,6 +159,7 @@ impl Builder {
 
     fn finish(mut self, root: usize) -> Vec<u8> {
         self.put_u32(0, root as u32);
+        self.align(8, 0);
         let mut output = Vec::with_capacity(self.data.len() + 4);
         output.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
         output.extend_from_slice(&self.data);

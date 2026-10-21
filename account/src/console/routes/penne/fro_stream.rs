@@ -82,11 +82,36 @@ impl FroSession {
                     return;
                 };
                 if update.user_id != self.user_id {
-                    eprintln!(
-                        "[TEMP BYPASS] penne-fro session={} user={} rejected mismatched presence claimed_user={}",
-                        self.session_id, self.user_id, update.user_id
-                    );
-                    // return;
+                    let current: sqlx::Result<Option<(String,)>> = sqlx::query_as(
+                        "SELECT baas_user_id FROM penne_links WHERE penne_id = $1 AND account_id = $2",
+                    )
+                    .bind(&self.penne_id)
+                    .bind(&self.account_id)
+                    .fetch_optional(&self.db)
+                    .await;
+                    match current {
+                        Ok(Some((user_id,))) if user_id == update.user_id => {
+                            eprintln!(
+                                "penne-fro session={} identity updated old_user={} new_user={}",
+                                self.session_id, self.user_id, user_id
+                            );
+                            self.user_id = user_id;
+                        }
+                        Ok(_) => {
+                            eprintln!(
+                                "penne-fro session={} rejected mismatched presence ticket_user={} claimed_user={}",
+                                self.session_id, self.user_id, update.user_id
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "penne-fro session={} presence identity lookup failed: {err}",
+                                self.session_id
+                            );
+                            return;
+                        }
+                    }
                 }
                 let friend_fields = update.extras.get("friends");
                 eprintln!(
