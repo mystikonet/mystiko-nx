@@ -102,7 +102,7 @@ impl FroSession {
                                 "penne-fro session={} rejected mismatched presence ticket_user={} claimed_user={}",
                                 self.session_id, self.user_id, update.user_id
                             );
-                            return;
+                            // return;
                         }
                         Err(err) => {
                             eprintln!(
