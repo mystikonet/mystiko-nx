@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["account", "dauth", "scsi"]
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+actix-web = "4.14"
+base64 = "0.22"
+bcrypt = "0.19"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+hmac = "0.13"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid", "migrate"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+uuid = { version = "1", features = ["v4", "serde"] }

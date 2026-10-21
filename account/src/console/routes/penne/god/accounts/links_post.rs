@@ -1,0 +1,125 @@
+use crate::console::routes::RouteContext;
+use crate::console::*;
+
+pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+    let hostname = ctx.hostname;
+    let path = ctx.path;
+    let method = ctx.method;
+    let db = ctx.db;
+    let console = ctx.console;
+    let request = ctx.request;
+    let body = ctx.body;
+    if matches_host(&hostname, "god.hac.lp1.penne.srv.nintendo.net")
+        && method == Method::POST
+        && path.starts_with("/v1/accounts/")
+        && path.ends_with("/links")
+    {
+        let account_id = path
+            .trim_start_matches("/v1/accounts/")
+            .trim_end_matches("/links");
+        if account_id.len() != 32 || !account_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Some(json_error(
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "invalid account id",
+            ));
+        }
+        if console.dauth_public_key.is_none() {
+            return Some(json_error(
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                "dauth public key not configured",
+            ));
+        }
+        let Some(device_claims) =
+            device_bearer(&request).and_then(|token| console.verify_dauth_device(token))
+        else {
+            return Some(json_error(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                "invalid device token",
+            ));
+        };
+        let Ok(fields) = serde_json::from_slice::<Value>(&body) else {
+            return Some(json_error(
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "invalid JSON body",
+            ));
+        };
+        let Some(penne_id) = fields.get("penne_id").and_then(Value::as_str) else {
+            return Some(json_error(
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "penne_id required",
+            ));
+        };
+        let Some(password) = fields.get("password").and_then(Value::as_str) else {
+            return Some(json_error(
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "password required",
+            ));
+        };
+        if penne_id.is_empty() || password.is_empty() {
+            return Some(json_error(
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "missing link fields",
+            ));
+        }
+        let Some(claims) = fields
+            .get("nsa_id_token")
+            .and_then(Value::as_str)
+            .and_then(|token| console.verify(token, &baas_issuer()))
+        else {
+            return Some(json_error(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                "invalid nsa_id_token",
+            ));
+        };
+        let Some(user_id) = claims.get("sub").and_then(Value::as_str) else {
+            return Some(json_error(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                "invalid nsa_id_token",
+            ));
+        };
+        let Some(device_id) = claims.get("bs:did").and_then(Value::as_str) else {
+            return Some(json_error(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                "invalid nsa_id_token",
+            ));
+        };
+        if claims.get("typ").and_then(Value::as_str) != Some("id_token")
+            || claims.get("aud").and_then(Value::as_str) != Some(BAAS_AUDIENCE)
+            || !baas_device_matches(db, user_id, device_id).await
+        {
+            return Some(json_error(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                "invalid nsa_id_token",
+            ));
+        }
+        let Some(device_subject) = device_claims.get("sub").and_then(Value::as_str) else {
+            return Some(json_error(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                "invalid device token",
+            ));
+        };
+        let stored = sqlx::query("INSERT INTO penne_links (account_id, baas_user_id, device_subject) VALUES ($1, $2, $3) ON CONFLICT (account_id) DO UPDATE SET baas_user_id = EXCLUDED.baas_user_id WHERE penne_links.baas_user_id = EXCLUDED.baas_user_id AND penne_links.device_subject = EXCLUDED.device_subject")
+            .bind(account_id).bind(user_id).bind(device_subject).execute(db).await;
+        match stored {
+            Ok(result) if result.rows_affected() > 0 => {}
+            Ok(_) => {
+                return Some(json_error(
+                    actix_web::http::StatusCode::CONFLICT,
+                    "account link conflict",
+                ));
+            }
+            Err(_) => {
+                return Some(json_error(
+                    actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "link storage failed",
+                ));
+            }
+        }
+        return Some(
+            HttpResponse::Ok()
+                .content_type("application/json; charset=UTF-8")
+                .body(format!("{{\"nsa_id\":\"{user_id}\"}}")),
+        );
+    }
+    None
+}

@@ -1,0 +1,16 @@
+[package]
+name = "mystiko-dauth"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+actix-web.workspace = true
+base64.workspace = true
+chrono.workspace = true
+rand = "0.8"
+rsa = { version = "0.9", features = ["pem", "sha2"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded = "0.7"
+sha2 = { version = "0.10", features = ["oid"] }
+uuid.workspace = true
