@@ -37,9 +37,9 @@ impl<'a> Message<'a> {
         let user_id = read_string(self.data, table_field(self.data, body, 1)?)?;
         let detail = follow(self.data, table_field(self.data, body, 2)?)?;
         let state = match read_u16(self.data, table_field(self.data, detail, 0)?)? {
-            1 => "INACTIVE",
+            3 => "INACTIVE",
             2 => "ONLINE",
-            3 => "PLAYING",
+            1 => "PLAYING",
             _ => return None,
         };
         let extras: Value =

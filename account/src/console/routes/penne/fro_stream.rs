@@ -180,13 +180,13 @@ impl FroSession {
     }
 
     async fn receive_event(&mut self, event: PresenceEvent) {
-        if event.user_id == self.user_id {
-            eprintln!(
-                "penne-fro session={} user={} presence event skipped reason=self",
-                self.session_id, self.user_id
-            );
-            return;
-        }
+        // if event.user_id == self.user_id {
+        //     eprintln!(
+        //         "penne-fro session={} user={} presence event skipped reason=self",
+        //         self.session_id, self.user_id
+        //     );
+        //     return;
+        // }
         eprintln!(
             "penne-fro session={} user={} presence event received source={} state={}",
             self.session_id,
