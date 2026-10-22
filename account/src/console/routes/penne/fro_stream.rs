@@ -2,7 +2,7 @@
 // cant you just use xmpp nintendo...
 
 use crate::console::*;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use super::wire;
 
@@ -13,8 +13,8 @@ struct FroSession {
     db: PgPool,
     console: web::Data<ConsoleState>,
     user_id: String,
-    penne_id: String,
-    account_id: String,
+    device_subject: String,
+    active_users: HashSet<String>,
     session_id: Uuid,
     events: tokio::sync::broadcast::Receiver<PresenceEvent>,
     heartbeat: tokio::time::Interval,
@@ -81,37 +81,26 @@ impl FroSession {
                     );
                     return;
                 };
-                if update.user_id != self.user_id {
-                    let current: sqlx::Result<Option<(String,)>> = sqlx::query_as(
-                        "SELECT baas_user_id FROM penne_links WHERE penne_id = $1 AND account_id = $2",
-                    )
-                    .bind(&self.penne_id)
-                    .bind(&self.account_id)
-                    .fetch_optional(&self.db)
-                    .await;
-                    match current {
-                        Ok(Some((user_id,))) if user_id == update.user_id => {
-                            eprintln!(
-                                "penne-fro session={} identity updated old_user={} new_user={}",
-                                self.session_id, self.user_id, user_id
-                            );
-                            self.user_id = user_id;
-                        }
-                        Ok(_) => {
-                            eprintln!(
-                                "penne-fro session={} rejected mismatched presence ticket_user={} claimed_user={}",
-                                self.session_id, self.user_id, update.user_id
-                            );
-                            // return;
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "penne-fro session={} presence identity lookup failed: {err}",
-                                self.session_id
-                            );
-                            return;
-                        }
-                    }
+                let linked: sqlx::Result<bool> = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM penne_links WHERE baas_user_id = $1 AND device_subject = $2)",
+                )
+                .bind(&update.user_id)
+                .bind(&self.device_subject)
+                .fetch_one(&self.db)
+                .await;
+                if !matches!(linked, Ok(true))
+                    || !baas_device_matches(&self.db, &update.user_id, &update.device_account_id)
+                        .await
+                {
+                    eprintln!(
+                        "penne-fro session={} rejected presence ticket_user={} claimed_user={} device_account={} linked={:?}",
+                        self.session_id,
+                        self.user_id,
+                        update.user_id,
+                        update.device_account_id,
+                        linked
+                    );
+                    return;
                 }
                 let friend_fields = update.extras.get("friends");
                 eprintln!(
@@ -142,7 +131,7 @@ impl FroSession {
                 let row: sqlx::Result<(DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
                     "INSERT INTO console_presence (baas_user_id, session_id, state, extras, updated_at, expires_at) VALUES ($1, $2, $3, $4, now(), now() + interval '90 seconds') ON CONFLICT (baas_user_id) DO UPDATE SET session_id = EXCLUDED.session_id, state = EXCLUDED.state, extras = EXCLUDED.extras, updated_at = now(), expires_at = EXCLUDED.expires_at RETURNING updated_at, logout_at",
                 )
-                .bind(&self.user_id)
+                .bind(&update.user_id)
                 .bind(self.session_id)
                 .bind(&update.state)
                 .bind(&update.extras)
@@ -153,30 +142,31 @@ impl FroSession {
                         eprintln!(
                             "penne-fro session={} user={} presence stored state={} updated_at={} expires_in_seconds=90",
                             self.session_id,
-                            self.user_id,
+                            update.user_id,
                             update.state,
                             updated_at.timestamp()
                         );
                         let presence = json!({
-                            "userId":self.user_id,"state":update.state,"extras":update.extras,
+                            "userId":update.user_id,"state":update.state,"extras":update.extras,
                             "pf":1,"updatedAt":updated_at.timestamp(),
                             "logoutAt":logout_at.map(|value| value.timestamp()).unwrap_or(0)
                         });
+                        self.active_users.insert(update.user_id.clone());
                         let receivers = self
                             .console
-                            .broadcast_presence(self.user_id.clone(), presence);
+                            .broadcast_presence(update.user_id.clone(), presence);
                         eprintln!(
                             "penne-fro session={} user={} presence broadcast receivers={}",
-                            self.session_id, self.user_id, receivers
+                            self.session_id, update.user_id, receivers
                         );
                         self.outgoing.push_back(wire::acknowledged(
                             now,
-                            &self.user_id,
+                            &update.user_id,
                             &update.device_account_id,
                         ));
                         eprintln!(
                             "penne-fro session={} user={} presence ack queued device_account={}",
-                            self.session_id, self.user_id, update.device_account_id
+                            self.session_id, update.user_id, update.device_account_id
                         );
                     }
                     Err(err) => eprintln!(
@@ -205,13 +195,13 @@ impl FroSession {
     }
 
     async fn receive_event(&mut self, event: PresenceEvent) {
-        // if event.user_id == self.user_id {
-        //     eprintln!(
-        //         "penne-fro session={} user={} presence event skipped reason=self",
-        //         self.session_id, self.user_id
-        //     );
-        //     return;
-        // }
+        if self.active_users.contains(&event.user_id) {
+            eprintln!(
+                "penne-fro session={} user={} presence event skipped reason=self",
+                self.session_id, self.user_id
+            );
+            return;
+        }
         eprintln!(
             "penne-fro session={} user={} presence event received source={} state={}",
             self.session_id,
@@ -223,86 +213,85 @@ impl FroSession {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
         );
-        let friendship: sqlx::Result<Option<(i64,)>> = sqlx::query_as(
-            "SELECT 1::bigint FROM console_profiles source JOIN console_profiles recipient ON recipient.baas_user_id = $1 JOIN friendships f ON f.pid_low = LEAST(source.pid, recipient.pid) AND f.pid_high = GREATEST(source.pid, recipient.pid) WHERE source.baas_user_id = $2 LIMIT 1",
-        )
-        .bind(&self.user_id)
-        .bind(&event.user_id)
-        .fetch_optional(&self.db)
-        .await;
-        match friendship {
-            Ok(Some(_)) => {
-                eprintln!(
-                    "penne-fro session={} user={} friendship matched source={}",
-                    self.session_id, self.user_id, event.user_id
-                );
-                let now = Utc::now().timestamp() as u64;
-                let notification = json!({
-                    "value":event.presence,"createdAt":now,"type":"presence_updated"
-                });
-                self.outgoing.push_back(wire::notification(
-                    now,
-                    &random_token(20),
-                    &notification,
-                    &self.penne_id,
-                    &self.account_id,
-                    &self.user_id,
-                ));
-                eprintln!(
-                    "penne-fro session={} user={} presence notification queued source={} queue_depth={}",
-                    self.session_id,
-                    self.user_id,
-                    event.user_id,
-                    self.outgoing.len()
-                );
+        for recipient_id in &self.active_users {
+            let friendship: sqlx::Result<Option<(String, String)>> = sqlx::query_as(
+                "SELECT link.account_id, link.penne_id FROM penne_links link JOIN console_profiles recipient ON recipient.baas_user_id = link.baas_user_id JOIN console_profiles source ON source.baas_user_id = $2 JOIN friendships f ON f.pid_low = LEAST(source.pid, recipient.pid) AND f.pid_high = GREATEST(source.pid, recipient.pid) WHERE link.baas_user_id = $1 AND link.device_subject = $3 AND link.penne_id IS NOT NULL LIMIT 1",
+            )
+            .bind(recipient_id)
+            .bind(&event.user_id)
+            .bind(&self.device_subject)
+            .fetch_optional(&self.db)
+            .await;
+            match friendship {
+                Ok(Some((account_id, penne_id))) => {
+                    let now = Utc::now().timestamp() as u64;
+                    let notification = json!({
+                        "value":event.presence,"createdAt":now,"type":"presence_updated"
+                    });
+                    self.outgoing.push_back(wire::notification(
+                        now,
+                        &random_token(20),
+                        &notification,
+                        &penne_id,
+                        &account_id,
+                        recipient_id,
+                    ));
+                    eprintln!(
+                        "penne-fro session={} recipient={} presence notification queued source={} queue_depth={}",
+                        self.session_id,
+                        recipient_id,
+                        event.user_id,
+                        self.outgoing.len()
+                    );
+                }
+                Ok(None) => eprintln!(
+                    "penne-fro session={} recipient={} presence event skipped source={} reason=not_friends",
+                    self.session_id, recipient_id, event.user_id
+                ),
+                Err(err) => eprintln!(
+                    "penne-fro session={} recipient={} friendship lookup failed source={}: {err}",
+                    self.session_id, recipient_id, event.user_id
+                ),
             }
-            Ok(None) => eprintln!(
-                "penne-fro session={} user={} presence event skipped source={} reason=not_friends",
-                self.session_id, self.user_id, event.user_id
-            ),
-            Err(err) => eprintln!(
-                "penne-fro session={} user={} friendship lookup failed source={}: {err}",
-                self.session_id, self.user_id, event.user_id
-            ),
         }
     }
 
     async fn close_presence(&self) {
-        let row: sqlx::Result<Option<(Value, DateTime<Utc>)>> = sqlx::query_as(
+        for user_id in &self.active_users {
+            let row: sqlx::Result<Option<(Value, DateTime<Utc>)>> = sqlx::query_as(
             "UPDATE console_presence SET state = 'OFFLINE', logout_at = now(), updated_at = now(), expires_at = now() WHERE baas_user_id = $1 AND session_id = $2 RETURNING extras, logout_at",
         )
-        .bind(&self.user_id)
+        .bind(user_id)
         .bind(self.session_id)
         .fetch_optional(&self.db)
         .await;
-        match row {
-            Ok(Some((extras, logout_at))) => {
-                eprintln!(
-                    "penne-fro session={} user={} offline presence stored at={}",
-                    self.session_id,
-                    self.user_id,
-                    logout_at.timestamp()
-                );
-                let presence = json!({
-                    "userId":self.user_id,"state":"OFFLINE","extras":extras,
-                    "pf":1,"updatedAt":logout_at.timestamp(),"logoutAt":logout_at.timestamp()
-                });
-                let receivers = self
-                    .console
-                    .broadcast_presence(self.user_id.clone(), presence);
-                eprintln!(
-                    "penne-fro session={} user={} offline presence broadcast receivers={}",
-                    self.session_id, self.user_id, receivers
-                );
+            match row {
+                Ok(Some((extras, logout_at))) => {
+                    eprintln!(
+                        "penne-fro session={} user={} offline presence stored at={}",
+                        self.session_id,
+                        user_id,
+                        logout_at.timestamp()
+                    );
+                    let presence = json!({
+                        "userId":user_id,"state":"OFFLINE","extras":extras,
+                        "pf":1,"updatedAt":logout_at.timestamp(),"logoutAt":logout_at.timestamp()
+                    });
+                    let receivers = self.console.broadcast_presence(user_id.clone(), presence);
+                    eprintln!(
+                        "penne-fro session={} user={} offline presence broadcast receivers={}",
+                        self.session_id, user_id, receivers
+                    );
+                }
+                Ok(None) => eprintln!(
+                    "penne-fro session={} user={} offline presence skipped reason=session_replaced_or_no_presence",
+                    self.session_id, user_id
+                ),
+                Err(err) => eprintln!(
+                    "penne-fro session={} user={} offline update failed: {err}",
+                    self.session_id, user_id
+                ),
             }
-            Ok(None) => eprintln!(
-                "penne-fro session={} user={} offline presence skipped reason=session_replaced_or_no_presence",
-                self.session_id, self.user_id
-            ),
-            Err(err) => eprintln!(
-                "penne-fro session={} user={} offline update failed: {err}",
-                self.session_id, self.user_id
-            ),
         }
     }
 }
@@ -347,13 +336,13 @@ pub(crate) async fn fro_stream(
         eprintln!("penne-fro rejected ticket reason=missing_bearer host={hostname}");
         return json_error(actix_web::http::StatusCode::UNAUTHORIZED, "ticket required");
     };
-    let linked: sqlx::Result<Option<(String, String, String)>> = sqlx::query_as(
-        "SELECT t.baas_user_id, t.penne_id, l.account_id FROM penne_tickets t JOIN penne_links l ON l.penne_id = t.penne_id AND l.baas_user_id = t.baas_user_id WHERE t.ticket_hash = $1 AND t.expires_at > now()",
+    let linked: sqlx::Result<Option<(String, String, String, String)>> = sqlx::query_as(
+        "SELECT t.baas_user_id, t.penne_id, l.account_id, l.device_subject FROM penne_tickets t JOIN penne_links l ON l.penne_id = t.penne_id AND l.baas_user_id = t.baas_user_id WHERE t.ticket_hash = $1 AND t.expires_at > now()",
     )
     .bind(token_hash(ticket))
     .fetch_optional(&state.db)
     .await;
-    let (user_id, penne_id, account_id) = match linked {
+    let (user_id, penne_id, account_id, device_subject) = match linked {
         Ok(Some(value)) => value,
         Ok(None) => {
             eprintln!(
@@ -391,8 +380,8 @@ pub(crate) async fn fro_stream(
         events: console.presence_events.subscribe(),
         console,
         user_id,
-        penne_id,
-        account_id,
+        device_subject,
+        active_users: HashSet::new(),
         session_id,
         heartbeat,
         received_frames: 0,

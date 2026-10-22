@@ -215,6 +215,7 @@ pub(crate) fn subscribed(now: u64) -> Vec<u8> {
 
 pub(crate) fn acknowledged(now: u64, user_id: &str, device_id: &str) -> Vec<u8> {
     let (mut builder, root) = server_message(9, 28, &[23, 24, 16, 4], now);
+    builder.data.extend_from_slice(&[0, 0]);
     let body = builder.table(8, &[4], false);
     builder.point(root + 24, body);
     let name = builder.string(&format!("{user_id}/{device_id}"));
