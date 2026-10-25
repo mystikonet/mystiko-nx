@@ -2,9 +2,8 @@
 set -euo pipefail
 
 : "${CI_REGISTRY_IMAGE:?CI_REGISTRY_IMAGE is required}"
-: "${GITHUB_SHA:?GITHUB_SHA is required}"
 
-tag="${GITHUB_SHA:0:6}"
+tag="${CI_COMMIT_SHA:0:6}"
 image_root="${CI_REGISTRY_IMAGE,,}"
 
 cargo build --release --locked \

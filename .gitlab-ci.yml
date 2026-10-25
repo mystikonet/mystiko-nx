@@ -1,0 +1,27 @@
+stages:
+  - build
+
+variables:
+  GIT_SUBMODULE_STRATEGY: "recursive"
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+
+build:
+  stage: build
+  tags:
+    - debian
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: cargo
+    paths:
+      - .cargo/registry/
+      - .cargo/git/
+      - target/
+  script:
+    - printf '%s' "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
+    - bash .ci/build.sh
