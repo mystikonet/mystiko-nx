@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["account", "dauth", "scsi"]
+members = ["account", "dauth"]
 
 [workspace.package]
 edition = "2024"

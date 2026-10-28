@@ -16,9 +16,3 @@ COPY dist/mystiko-dauth /app/mystiko-dauth
 ENV MYSTIKO_DAUTH_LISTEN=0.0.0.0:8081
 EXPOSE 8081/tcp
 ENTRYPOINT ["/app/mystiko-dauth"]
-
-FROM base AS scsi
-COPY dist/mystiko-scsi /app/mystiko-scsi
-ENV MYSTIKO_SCSI_LISTEN=0.0.0.0:8083
-EXPOSE 8083/tcp
-ENTRYPOINT ["/app/mystiko-scsi"]

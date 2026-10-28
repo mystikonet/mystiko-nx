@@ -8,15 +8,13 @@ image_root="${CI_REGISTRY_IMAGE,,}"
 
 cargo build --release --locked \
     -p mystiko-account \
-    -p mystiko-dauth \
-    -p mystiko-scsi
+    -p mystiko-dauth
 
 mkdir -p dist
 cp target/release/mystiko-account dist/
 cp target/release/mystiko-dauth dist/
-cp target/release/mystiko-scsi dist/
 
-for service in account dauth scsi; do
+for service in account dauth; do
     image="$image_root/$service:$tag"
     docker build -f Dockerfile --target "$service" -t "$image" .
     docker push "$image"

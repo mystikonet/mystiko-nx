@@ -1375,27 +1375,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mystiko-scsi"
-version = "0.1.0"
-dependencies = [
- "actix-web",
- "base64 0.22.1",
- "chrono",
- "futures-util",
- "hex",
- "hmac 0.12.1",
- "rsa",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2 0.10.9",
- "sqlx",
- "tokio",
- "tokio-util",
- "uuid",
-]
-
-[[package]]
 name = "num-bigint-dig"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
