@@ -1336,7 +1336,7 @@ name = "mystiko-account"
 version = "0.1.0"
 dependencies = [
  "actix-web",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bcrypt",
  "chrono",
  "futures-util",
@@ -1363,7 +1363,7 @@ name = "mystiko-dauth"
 version = "0.1.0"
 dependencies = [
  "actix-web",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "rand 0.8.8",
  "rsa",
