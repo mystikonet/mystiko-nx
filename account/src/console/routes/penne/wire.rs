@@ -1,4 +1,4 @@
-use rand08::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use serde_json::Value;
 
 // fuck you nintendo fuck you nintendo fuck you nintendo fuck you nintendo
@@ -194,7 +194,7 @@ pub(crate) fn channel_ready(now: u64) -> Vec<u8> {
     let item = builder.table(12, &[8, 4], false);
     builder.point(list + 4, item);
     let mut bytes = [0_u8; 20];
-    OsRng.fill_bytes(&mut bytes);
+    let _ = SysRng.try_fill_bytes(&mut bytes);
     let token = builder.vector(&bytes);
     builder.point(item + 4, token);
     let label = builder.string("c-storage.summary");

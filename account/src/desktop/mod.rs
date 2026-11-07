@@ -6,7 +6,7 @@ use actix_web::http::StatusCode;
 use actix_web::{HttpRequest, HttpResponse, web};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
-use rand08::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;

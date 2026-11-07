@@ -6,7 +6,7 @@ pub(crate) async fn guest(state: web::Data<State>, body: web::Json<Value>) -> Ht
         return error(StatusCode::BAD_REQUEST, "invalid username");
     }
     let mut random = [0u8; 32];
-    OsRng.fill_bytes(&mut random);
+    let _ = SysRng.try_fill_bytes(&mut random);
     let password_hash =
         match web::block(move || bcrypt::hash(hex::encode(random), bcrypt::DEFAULT_COST)).await {
             Ok(Ok(value)) => value,

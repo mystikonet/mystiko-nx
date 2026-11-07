@@ -13,13 +13,11 @@ futures-util = "0.3"
 hmac.workspace = true
 jpeg-decoder = "0.3.2"
 rand.workspace = true
-rand08 = { package = "rand", version = "0.8" }
-rsa = { version = "0.9", features = ["pem", "sha2"] }
+rsa = { version = "0.10.0-rc.22", features = ["pkcs1v15"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded = "0.7"
 sha2.workspace = true
-sha2_010 = { package = "sha2", version = "0.10", features = ["oid"] }
 sqlx.workspace = true
 subtle = "2"
 tokio = { workspace = true, features = ["time"] }

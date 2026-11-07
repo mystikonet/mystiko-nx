@@ -61,7 +61,7 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
         };
         let mut bytes = [0_u8; 116];
-        OsRng.fill_bytes(&mut bytes);
+        let _ = SysRng.try_fill_bytes(&mut bytes);
         let ticket = URL_SAFE.encode(bytes);
         if let Err(err) = sqlx::query("DELETE FROM penne_tickets WHERE expires_at <= now()")
             .execute(ctx.db)

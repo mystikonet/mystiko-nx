@@ -18,9 +18,9 @@
 
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, web};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs1v15::SigningKey,
     pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding},
     signature::{SignatureEncoding, Signer},
@@ -32,8 +32,8 @@ use std::{env, fs, io, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, s
 use uuid::Uuid;
 
 struct State {
-    device_key: RsaPrivateKey,
-    application_key: RsaPrivateKey,
+    device_key: PrivateKey,
+    application_key: PrivateKey,
     device_id: String,
     serial: String,
 }
@@ -57,11 +57,11 @@ fn b64(bytes: &[u8]) -> String {
 
 fn rand_b64(length: usize) -> String {
     let mut bytes = vec![0; length];
-    OsRng.fill_bytes(&mut bytes);
+    let _ = SysRng.try_fill_bytes(&mut bytes);
     b64(&bytes)
 }
 
-fn jwt(key: &RsaPrivateKey, kid: &str, jku: &str, payload: Value) -> String {
+fn jwt(key: &PrivateKey, kid: &str, jku: &str, payload: Value) -> String {
     let header = json!({"alg":"RS256","typ":"JWT","kid":kid,"jku":jku});
     let input = format!(
         "{}.{}",
@@ -72,10 +72,10 @@ fn jwt(key: &RsaPrivateKey, kid: &str, jku: &str, payload: Value) -> String {
     format!("{input}.{}", b64(&signature.to_bytes()))
 }
 
-fn jwks(key: &RsaPrivateKey, kid: &str) -> Value {
+fn jwks(key: &PrivateKey, kid: &str) -> Value {
     use rsa::traits::PublicKeyParts;
     let public = key.to_public_key();
-    json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":kid,"n":b64(&public.n().to_bytes_be()),"e":b64(&public.e().to_bytes_be())}]})
+    json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":kid,"n":b64(&public.n().to_be_bytes()),"e":b64(&public.e().to_be_bytes())}]})
 }
 
 fn device_token(state: &State, client_id: &str) -> String {
@@ -206,12 +206,12 @@ async fn route(
     response
 }
 
-fn load_key(path: PathBuf) -> io::Result<RsaPrivateKey> {
+fn load_key(path: PathBuf) -> io::Result<PrivateKey> {
     if path.exists() {
-        return RsaPrivateKey::from_pkcs8_pem(&fs::read_to_string(&path)?)
+        return PrivateKey::from_pkcs8_pem(&fs::read_to_string(&path)?)
             .map_err(io::Error::other);
     }
-    let key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(io::Error::other)?;
+    let key = PrivateKey::new(&mut SysRng, 2048).map_err(io::Error::other)?;
     let pem = key.to_pkcs8_pem(LineEnding::LF).map_err(io::Error::other)?;
     fs::OpenOptions::new()
         .write(true)

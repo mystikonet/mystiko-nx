@@ -8,9 +8,9 @@ use base64::{
 use bcrypt::{DEFAULT_COST, hash, verify};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::StreamExt;
-use rand08::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use rsa::{
-    RsaPrivateKey, RsaPublicKey,
+    PrivateKey, PublicKey,
     pkcs1v15::{Signature, SigningKey, VerifyingKey},
     pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, LineEnding},
     signature::{SignatureEncoding, Signer, Verifier},
@@ -19,7 +19,6 @@ use rsa::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sha2_010::Sha256 as RsaSha256;
 use sqlx::{FromRow, PgPool};
 use std::{env, fs, io, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
@@ -58,13 +57,13 @@ struct RyujinxTokenRequest {
 
 #[derive(Clone)]
 pub struct ConsoleState {
-    key: Arc<RsaPrivateKey>,
+    key: Arc<PrivateKey>,
     na_kid: String,
     baas_id_kid: String,
     baas_access_kid: String,
     baas_app_kid: String,
     redirect_uris: Vec<String>,
-    dauth_public_key: Option<Arc<RsaPublicKey>>,
+    dauth_public_key: Option<Arc<PublicKey>>,
     npns_token: String,
     presence_events: tokio::sync::broadcast::Sender<PresenceEvent>,
 }
@@ -93,7 +92,7 @@ pub(crate) struct Identity {
 
 fn random_token(size: usize) -> String {
     let mut bytes = vec![0_u8; size];
-    OsRng.fill_bytes(&mut bytes);
+    let _ = SysRng.try_fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -101,14 +100,14 @@ fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-fn load_key(path: PathBuf) -> io::Result<RsaPrivateKey> {
+fn load_key(path: PathBuf) -> io::Result<PrivateKey> {
     if path.exists() {
-        return RsaPrivateKey::from_pkcs8_pem(&fs::read_to_string(path)?).map_err(io::Error::other);
+        return PrivateKey::from_pkcs8_pem(&fs::read_to_string(path)?).map_err(io::Error::other);
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(io::Error::other)?;
+    let key = PrivateKey::new(&mut SysRng, 2048).map_err(io::Error::other)?;
     let pem = key.to_pkcs8_pem(LineEnding::LF).map_err(io::Error::other)?;
     fs::OpenOptions::new()
         .write(true)
@@ -138,7 +137,7 @@ impl ConsoleState {
             .ok()
             .map(|path| {
                 let pem = fs::read_to_string(path)?;
-                RsaPublicKey::from_public_key_pem(&pem).map_err(io::Error::other)
+                PublicKey::from_public_key_pem(&pem).map_err(io::Error::other)
             })
             .transpose()?
             .map(Arc::new);
@@ -172,7 +171,7 @@ impl ConsoleState {
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(payload.to_string())
         );
-        let signature = SigningKey::<RsaSha256>::new((*self.key).clone()).sign(input.as_bytes());
+        let signature = SigningKey::<Sha256>::new((*self.key).clone()).sign(input.as_bytes());
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
     }
 
@@ -192,7 +191,7 @@ impl ConsoleState {
         }
         let signature =
             Signature::try_from(URL_SAFE_NO_PAD.decode(signature).ok()?.as_slice()).ok()?;
-        VerifyingKey::<RsaSha256>::new(self.key.to_public_key())
+        VerifyingKey::<Sha256>::new(self.key.to_public_key())
             .verify(format!("{header}.{payload}").as_bytes(), &signature)
             .ok()?;
         let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
@@ -223,7 +222,7 @@ impl ConsoleState {
         }
         let signature =
             Signature::try_from(URL_SAFE_NO_PAD.decode(signature).ok()?.as_slice()).ok()?;
-        VerifyingKey::<RsaSha256>::new((**public_key).clone())
+        VerifyingKey::<Sha256>::new((**public_key).clone())
             .verify(format!("{header}.{payload}").as_bytes(), &signature)
             .ok()?;
         let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
@@ -238,8 +237,8 @@ impl ConsoleState {
 
     fn jwks(&self) -> Value {
         let public = self.key.to_public_key();
-        let n = URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-        let e = URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+        let n = URL_SAFE_NO_PAD.encode(public.n().to_be_bytes());
+        let e = URL_SAFE_NO_PAD.encode(public.e().to_be_bytes());
         json!({"keys":[
             {"kty":"RSA","use":"sig","alg":"RS256","kid":self.na_kid,"n":n,"e":e},
             {"kty":"RSA","use":"sig","alg":"RS256","kid":self.baas_id_kid,"n":n,"e":e},
@@ -482,9 +481,9 @@ fn ryujinx_token(
     let mut subject = [0_u8; 16];
     let mut device = [0_u8; 16];
     let mut device_account = [0_u8; 16];
-    OsRng.fill_bytes(&mut subject);
-    OsRng.fill_bytes(&mut device);
-    OsRng.fill_bytes(&mut device_account);
+    let _ = SysRng.try_fill_bytes(&mut subject);
+    let _ = SysRng.try_fill_bytes(&mut device);
+    let _ = SysRng.try_fill_bytes(&mut device_account);
     let now = Utc::now().timestamp();
     let issuer = baas_issuer();
     let certificates_url = format!("{issuer}/1.0.0/certificates");

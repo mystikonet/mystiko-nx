@@ -25,7 +25,7 @@ use actix_web::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bcrypt::{DEFAULT_COST, hash, verify};
 use chrono::{Duration, Utc};
-use rand08::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool, postgres::PgPoolOptions};
@@ -268,7 +268,7 @@ fn valid_username(value: &str) -> bool {
 
 fn new_nex_password() -> String {
     let mut bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut bytes);
+    let _ = SysRng.try_fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
