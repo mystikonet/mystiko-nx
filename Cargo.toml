@@ -7,7 +7,7 @@ edition = "2024"
 
 [workspace.dependencies]
 actix-web = "4.14"
-base64 = "0.22"
+base64 = "0.23"
 bcrypt = "0.19"
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
