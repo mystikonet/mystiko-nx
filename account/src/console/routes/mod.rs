@@ -11,6 +11,7 @@ pub(crate) struct RouteContext<'a> {
 pub(crate) mod baas;
 pub(crate) mod bcat;
 pub(crate) mod beach;
+pub(crate) mod bvc;
 pub(crate) mod capi;
 pub(crate) mod conntest;
 pub(crate) mod dispatch;

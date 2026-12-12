@@ -30,6 +30,9 @@ pub(crate) async fn route(
         request: &request,
         body: &body,
     };
+    if let Some(response) = super::bvc::version::try_route(&ctx).await {
+        return response;
+    }
     if let Some(response) = super::five::invitations_inbox::try_route(&ctx).await {
         return response;
     }

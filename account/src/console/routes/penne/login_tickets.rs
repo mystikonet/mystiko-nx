@@ -5,7 +5,7 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
     let path = ctx.path;
     let method = ctx.method;
     let now = Utc::now().timestamp();
-    let frontline = "fro-4.hac.lp1.penne.srv.nintendo.net";
+    let frontline = "fro-4.hac.lp1.penne.srv.mystiko.ink";
     if method == Method::POST && path == "/v1/login_tickets" {
         eprintln!(
             "penne-val login_tickets request body_bytes={} authorization_present={}",
