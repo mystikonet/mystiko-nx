@@ -42,6 +42,15 @@ pub(crate) async fn route(
     if let Some(response) = super::conntest::root::try_route(&ctx).await {
         return response;
     }
+    if let Some(response) = super::conntest::download::try_route(&ctx).await {
+        return response;
+    }
+    if let Some(response) = super::conntest::upload::try_route(&ctx).await {
+        return response;
+    }
+    if let Some(response) = super::conntest::ip::try_route(&ctx).await {
+        return response;
+    }
     if let Some(response) = super::bcat::cdn::try_route(&ctx).await {
         return response;
     }

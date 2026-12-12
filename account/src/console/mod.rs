@@ -540,8 +540,8 @@ fn user_object(identity: &Identity, did: &str) -> Value {
     );
     let mut user = json!({
         "id":identity.baas_user_id,"etag":etag,"nickname":nickname,"country":"","birthday":"0000-00-00",
-        "thumbnailUrl":format!("https://cdn-image-{BAAS_HOST}/1/{image}"),
-        "thumbnail2Url":format!("https://cdn-image-{BAAS_HOST}/2/{image}"),
+        "thumbnailUrl":format!("https://cdn-image-e0d67c509fb203858ebcb2fe3f88c2aa.baas.mystiko.ink/1/{image}"),
+        "thumbnail2Url":format!("https://cdn-image-e0d67c509fb203858ebcb2fe3f88c2aa.baas.mystiko.ink/2/{image}"),
         "deviceAccounts":[{"id":did}],
         "links":{"nintendoAccount":{"id":identity.na_id,"createdAt":now,"updatedAt":now},"friendCode":{"id":switch_friend_code(&identity.friend_code),"regenerable":true,"createdAt":now,"updatedAt":now}},
         "permissions":{"personalAnalytics":true,"personalNotification":true,"friendRequestReception":true,"friends":"EVERYONE","presence":"FRIENDS"},
@@ -558,8 +558,8 @@ fn pending_user_object(baas_user_id: &str, did: &str, password: &str) -> Value {
     let now = Utc::now().timestamp();
     json!({
         "id":baas_user_id,"etag":format!("\"{did}\""),"nickname":"","country":"","birthday":"0000-00-00",
-        "thumbnailUrl":format!("https://cdn-image-{BAAS_HOST}/1/default"),
-        "thumbnail2Url":format!("https://cdn-image-{BAAS_HOST}/2/default"),
+        "thumbnailUrl":format!("https://cdn-image-e0d67c509fb203858ebcb2fe3f88c2aa.baas.mystiko.ink/1/default"),
+        "thumbnail2Url":format!("https://cdn-image-e0d67c509fb203858ebcb2fe3f88c2aa.baas.mystiko.ink/2/default"),
         "deviceAccounts":[{"id":did,"password":password}],
         "links":{},
         "permissions":{"personalAnalytics":true,"personalNotification":true,"friendRequestReception":true,"friends":"EVERYONE","presence":"FRIENDS","presenceUpdatedAt":now,"personalAnalyticsUpdatedAt":now,"personalNotificationUpdatedAt":now},
