@@ -323,7 +323,7 @@ pub(crate) async fn fro_stream(
     if request.method() != Method::POST
         || !hostname.starts_with("fro-")
         || !(hostname.ends_with(".hac.lp1.penne.srv.nintendo.net")
-            || hostname.ends_with(".hac.lp1.penne.srv.mystiko.ink"))
+            || !hostname.ends_with(".hac.lp1.penne.srv.mystiko.ink"))
     {
         eprintln!(
             "penne-fro rejected route host={} method={}",
