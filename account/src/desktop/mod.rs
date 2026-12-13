@@ -54,6 +54,7 @@ async fn history_rows(state: &State, pid: i64) -> Result<Vec<Value>, HttpRespons
 }
 
 use api::avatar::avatar;
+use api::console_profile::{get_console_profile, update_console_profile};
 use api::fest_logo::get::fest_logo;
 use api::fest_logo::put::set_fest_logo;
 use api::friends::decline::decline;
@@ -91,6 +92,8 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
                 .route("/friends", web::get().to(list_friends))
                 .route("/profile", web::get().to(profile))
                 .route("/profile", web::put().to(update_profile))
+                .route("/console-profile", web::get().to(get_console_profile))
+                .route("/console-profile", web::put().to(update_console_profile))
                 .route("/avatar", web::get().to(avatar))
                 .route("/username", web::put().to(update_username))
                 .route("/username-available", web::get().to(username_available))

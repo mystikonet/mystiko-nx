@@ -1,4 +1,5 @@
 pub(crate) mod avatar;
+pub(crate) mod console_profile;
 pub(crate) mod fest_logo;
 pub(crate) mod friends;
 pub(crate) mod game_icon;

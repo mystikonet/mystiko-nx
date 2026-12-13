@@ -46,7 +46,7 @@ pub(crate) async fn presence(
             match user_id {
                 Ok(Some(user_id)) => {
                 let receivers = console.broadcast_presence(user_id.clone(), crate::console::desktop_presence_value(
-                    status as i32, app_id, &app_field, updated_at,
+                    &user_id, status as i32, app_id, &app_field, updated_at,
                 ));
                 eprintln!("desktop-presence broadcast pid={} baas_user_id={} receivers={}", account.pid, user_id, receivers);
                 }

@@ -180,8 +180,10 @@ impl FroSession {
                             "pf":1,"updatedAt":updated_at.timestamp(),
                             "logoutAt":logout_at.map(|value| value.timestamp()).unwrap_or(0)
                         });
-                        self.active_users
-                            .insert(update.user_id.clone(), canonical_user.clone());
+                        let first_presence = self
+                            .active_users
+                            .insert(update.user_id.clone(), canonical_user.clone())
+                            .is_none();
                         let receivers = self
                             .console
                             .broadcast_presence(canonical_user.clone(), presence);
@@ -198,6 +200,10 @@ impl FroSession {
                             "penne-fro session={} user={} presence ack queued device_account={}",
                             self.session_id, update.user_id, update.device_account_id
                         );
+                        if first_presence {
+                            self.send_presence_snapshot(&update.user_id, &canonical_user)
+                                .await;
+                        }
                     }
                     Err(err) => eprintln!(
                         "penne-fro session={} user={} presence storage failed: {err}",
@@ -225,17 +231,6 @@ impl FroSession {
     }
 
     async fn receive_event(&mut self, event: PresenceEvent) {
-        if self
-            .active_users
-            .values()
-            .any(|user| user == &event.user_id)
-        {
-            eprintln!(
-                "penne-fro session={} user={} presence event skipped reason=self",
-                self.session_id, self.user_id
-            );
-            return;
-        }
         eprintln!(
             "penne-fro session={} user={} presence event received source={} state={}",
             self.session_id,
@@ -247,8 +242,27 @@ impl FroSession {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
         );
-        for (recipient_id, canonical_user) in &self.active_users {
-            let friendship: sqlx::Result<Option<(String, String)>> = sqlx::query_as(
+        let recipients: Vec<(String, String)> = self
+            .active_users
+            .iter()
+            .map(|(recipient_id, canonical_user)| (recipient_id.clone(), canonical_user.clone()))
+            .collect();
+        for (recipient_id, canonical_user) in recipients {
+            if canonical_user == event.user_id {
+                continue;
+            }
+            self.send_presence_to_recipient(&recipient_id, &canonical_user, &event)
+                .await;
+        }
+    }
+
+    async fn send_presence_to_recipient(
+        &mut self,
+        recipient_id: &str,
+        canonical_user: &str,
+        event: &PresenceEvent,
+    ) {
+        let friendship: sqlx::Result<Option<(String, String)>> = sqlx::query_as(
                 "SELECT link.account_id, link.penne_id FROM penne_links link JOIN console_profiles recipient ON recipient.baas_user_id = $4 JOIN console_profiles source ON source.baas_user_id = $2 JOIN friendships f ON f.pid_low = LEAST(source.pid, recipient.pid) AND f.pid_high = GREATEST(source.pid, recipient.pid) WHERE link.baas_user_id = $1 AND link.device_subject = $3 AND link.penne_id IS NOT NULL LIMIT 1",
             )
             .bind(recipient_id)
@@ -257,37 +271,85 @@ impl FroSession {
             .bind(canonical_user)
             .fetch_optional(&self.db)
             .await;
-            match friendship {
-                Ok(Some((account_id, penne_id))) => {
-                    let now = Utc::now().timestamp() as u64;
-                    let notification = json!({
-                        "value":event.presence,"createdAt":now,"type":"presence_updated"
-                    });
-                    self.outgoing.push_back(wire::notification(
-                        now,
-                        &random_token(20),
-                        &notification,
-                        &penne_id,
-                        &account_id,
-                        recipient_id,
-                    ));
-                    eprintln!(
-                        "penne-fro session={} recipient={} presence notification queued source={} queue_depth={}",
-                        self.session_id,
-                        recipient_id,
-                        event.user_id,
-                        self.outgoing.len()
-                    );
-                }
-                Ok(None) => eprintln!(
-                    "penne-fro session={} recipient={} presence event skipped source={} reason=not_friends",
-                    self.session_id, recipient_id, event.user_id
-                ),
-                Err(err) => eprintln!(
-                    "penne-fro session={} recipient={} friendship lookup failed source={}: {err}",
-                    self.session_id, recipient_id, event.user_id
-                ),
+        match friendship {
+            Ok(Some((account_id, penne_id))) => {
+                let now = Utc::now().timestamp() as u64;
+                let notification = json!({
+                    "value":event.presence,"createdAt":now,"type":"presence_updated"
+                });
+                self.outgoing.push_back(wire::notification(
+                    now,
+                    &random_token(20),
+                    &notification,
+                    &penne_id,
+                    &account_id,
+                    recipient_id,
+                ));
+                eprintln!(
+                    "penne-fro session={} recipient={} presence notification queued source={} queue_depth={}",
+                    self.session_id,
+                    recipient_id,
+                    event.user_id,
+                    self.outgoing.len()
+                );
             }
+            Ok(None) => eprintln!(
+                "penne-fro session={} recipient={} presence event skipped source={} reason=not_friends",
+                self.session_id, recipient_id, event.user_id
+            ),
+            Err(err) => eprintln!(
+                "penne-fro session={} recipient={} friendship lookup failed source={}: {err}",
+                self.session_id, recipient_id, event.user_id
+            ),
+        }
+    }
+
+    async fn send_presence_snapshot(&mut self, recipient_id: &str, canonical_user: &str) {
+        let friend_pids: sqlx::Result<Vec<i64>> = sqlx::query_scalar(
+            "SELECT CASE WHEN f.pid_low = recipient.pid THEN f.pid_high ELSE f.pid_low END FROM friendships f JOIN console_profiles recipient ON recipient.baas_user_id = $1 WHERE f.pid_low = recipient.pid OR f.pid_high = recipient.pid LIMIT 300",
+        )
+        .bind(canonical_user)
+        .fetch_all(&self.db)
+        .await;
+        let friend_pids = match friend_pids {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!(
+                    "penne-fro session={} recipient={} snapshot lookup failed: {err}",
+                    self.session_id, canonical_user
+                );
+                return;
+            }
+        };
+        for pid in friend_pids {
+            let friend = match identity(&self.db, pid).await {
+                Ok(Some(value)) => value,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "penne-fro session={} recipient={} snapshot identity failed pid={pid}: {err}",
+                        self.session_id, canonical_user
+                    );
+                    continue;
+                }
+            };
+            let presence = match friend_presence(&self.db, &friend).await {
+                Ok(Some(value)) => value,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "penne-fro session={} recipient={} snapshot presence failed pid={pid}: {err}",
+                        self.session_id, canonical_user
+                    );
+                    continue;
+                }
+            };
+            let event = PresenceEvent {
+                user_id: friend.baas_user_id,
+                presence,
+            };
+            self.send_presence_to_recipient(recipient_id, canonical_user, &event)
+                .await;
         }
     }
 
@@ -503,6 +565,10 @@ pub(crate) async fn fro_stream(
                         Ok(event) => session.receive_event(event).await,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                             eprintln!("penne-fro session={} user={} notification backlog skipped={count}", session.session_id, session.user_id);
+                            let recipients: Vec<(String, String)> = session.active_users.iter().map(|(recipient, user)| (recipient.clone(), user.clone())).collect();
+                            for (recipient, user) in recipients {
+                                session.send_presence_snapshot(&recipient, &user).await;
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             eprintln!("penne-fro session={} user={} notification bus closed", session.session_id, session.user_id);

@@ -353,7 +353,7 @@ fn vermillion_device_id(console: &ConsoleState, request: &HttpRequest) -> String
     unreachable!()
 }
 
-async fn identity(db: &PgPool, pid: i64) -> sqlx::Result<Option<Identity>> {
+pub(crate) async fn identity(db: &PgPool, pid: i64) -> sqlx::Result<Option<Identity>> {
     sqlx::query("INSERT INTO console_profiles (pid, na_id, baas_user_id) VALUES ($1, lpad(to_hex($1::bigint), 16, '0'), lpad(to_hex($1::bigint + 1152921504606846976), 16, '0')) ON CONFLICT (pid) DO NOTHING")
         .bind(pid).execute(db).await?;
     sqlx::query_as::<_, Identity>("SELECT a.pid, a.username, a.email, a.friend_code, p.na_id, p.baas_user_id, p.nickname, p.mii, p.play_log, p.nx_account, p.avatar_id, p.avatar_updated_at FROM accounts a JOIN console_profiles p ON p.pid = a.pid WHERE a.pid = $1 AND NOT a.disabled AND NOT EXISTS (SELECT 1 FROM account_bans b WHERE b.pid = a.pid)")
@@ -796,6 +796,7 @@ pub(crate) fn app_field_from_json(data: &str) -> Vec<u8> {
 }
 
 pub(crate) fn desktop_presence_value(
+    user_id: &str,
     status: i32,
     app_id: &str,
     app_field: &[u8],
@@ -820,6 +821,7 @@ pub(crate) fn desktop_presence_value(
         })
     };
     json!({
+        "userId":user_id,
         "state":if status > 0 { "ONLINE" } else { "OFFLINE" },
         "pf":1,"updatedAt":updated_at.timestamp(),
         "logoutAt":if status > 0 { 0 } else { updated_at.timestamp() },
@@ -853,7 +855,11 @@ async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<V
                 desktop_at.timestamp()
             );
             Ok(Some(desktop_presence_value(
-                status, &app_id, &app_field, desktop_at,
+                &other.baas_user_id,
+                status,
+                &app_id,
+                &app_field,
+                desktop_at,
             )))
         }
         (Some((state, extras, updated_at, logout_at)), _) => {
@@ -869,7 +875,7 @@ async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<V
                 updated_at.timestamp()
             );
             Ok(Some(json!({
-                "state":state,"extras":extras,"pf":1,
+                "userId":other.baas_user_id,"state":state,"extras":extras,"pf":1,
                 "updatedAt":updated_at.timestamp(),
                 "logoutAt":logout_at.map(|value| value.timestamp()).unwrap_or(0)
             })))
@@ -884,7 +890,11 @@ async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<V
                 updated_at.timestamp()
             );
             Ok(Some(desktop_presence_value(
-                status, &app_id, &app_field, updated_at,
+                &other.baas_user_id,
+                status,
+                &app_id,
+                &app_field,
+                updated_at,
             )))
         }
         (None, None) => {
