@@ -23,11 +23,17 @@ pub(crate) async fn list_friends(state: web::Data<State>, request: HttpRequest) 
             let desktop_seen: Option<DateTime<Utc>> = row.get("last_seen");
             let console_seen: Option<DateTime<Utc>> = row.get("console_updated_at");
             let desktop_expires_at: Option<DateTime<Utc>> = row.get("desktop_expires_at");
+            let desktop_status: i32 = row.get("status");
             let console_state: Option<String> = row.get("console_state");
             let console_extras: Option<Value> = row.get("console_extras");
             let use_console = console_seen.is_some_and(|seen| {
-                desktop_expires_at.is_none_or(|expiry| expiry <= Utc::now())
-                    || desktop_seen.is_none_or(|desktop| seen >= desktop)
+                let console_online = matches!(console_state.as_deref(), Some("ONLINE" | "PLAYING"));
+                if console_online != (desktop_status > 0) {
+                    console_online
+                } else {
+                    desktop_expires_at.is_none_or(|expiry| expiry <= Utc::now())
+                        || desktop_seen.is_none_or(|desktop| seen >= desktop)
+                }
             });
             let (status, app_id, app_detail, app_field, platform, last_seen) = if use_console {
                 let extras = console_extras.unwrap_or_default();
@@ -42,8 +48,7 @@ pub(crate) async fn list_friends(state: web::Data<State>, request: HttpRequest) 
                 };
                 (status, app_id, app_detail, app_field, if status > 0 { "Switch" } else { "" }, console_seen)
             } else {
-                let status: i32 = row.get("status");
-                (status, row.get::<String,_>("app_id"), row.get::<String,_>("app_detail"), row.get::<Vec<u8>,_>("app_field"), if status > 0 { "Ryujinx" } else { "" }, desktop_seen)
+                (desktop_status, row.get::<String,_>("app_id"), row.get::<String,_>("app_detail"), row.get::<Vec<u8>,_>("app_field"), if desktop_status > 0 { "Ryujinx" } else { "" }, desktop_seen)
             };
             eprintln!("desktop-friends presence resolved caller_pid={} friend_pid={} source={} status={} app_id={} updated_at={:?}", account.pid, pid, if use_console { "penne" } else { "desktop" }, status, app_id, last_seen.map(|value| value.timestamp()));
             json!({"pid":pid,"username":username,"name":profile.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).unwrap_or(&username),"mii_name":row.get::<String,_>("mii_name"),"friend_code":row.get::<String,_>("friend_code"),"image":image,"favorite":row.get::<bool,_>("favorite"),"avatar_url":if image.is_empty() { String::new() } else { format!("/api/avatar?pid={pid}") },"nsa":row.get::<Option<String>,_>("na_id").unwrap_or_else(|| format!("{pid:016x}")),"since":row.get::<DateTime<Utc>,_>("friends_since").timestamp(),"last_seen":last_seen.map(|seen|seen.to_rfc3339()).unwrap_or_default(),"presence":{"status":status,"app_id":app_id,"app_detail":app_detail,"app_field":STANDARD.encode(app_field),"game":row.get::<String,_>("game"),"platform":platform,"icon":row.get::<String,_>("icon")}})

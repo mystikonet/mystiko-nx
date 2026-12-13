@@ -2,7 +2,7 @@
 // cant you just use xmpp nintendo...
 
 use crate::console::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use super::wire;
 
@@ -14,7 +14,7 @@ struct FroSession {
     console: web::Data<ConsoleState>,
     user_id: String,
     device_subject: String,
-    active_users: HashSet<String>,
+    active_users: HashMap<String, String>,
     session_id: Uuid,
     events: tokio::sync::broadcast::Receiver<PresenceEvent>,
     heartbeat: tokio::time::Interval,
@@ -88,10 +88,7 @@ impl FroSession {
                 .bind(&self.device_subject)
                 .fetch_one(&self.db)
                 .await;
-                if !matches!(linked, Ok(true))
-                    || !baas_device_matches(&self.db, &update.user_id, &update.device_account_id)
-                        .await
-                {
+                if !matches!(linked, Ok(true)) {
                     eprintln!(
                         "penne-fro session={} rejected presence ticket_user={} claimed_user={} device_account={} linked={:?}",
                         self.session_id,
@@ -101,6 +98,38 @@ impl FroSession {
                         linked
                     );
                     return;
+                }
+                let canonical_user: sqlx::Result<Option<String>> = sqlx::query_scalar(
+                    "SELECT p.baas_user_id FROM console_devices d JOIN console_profiles p ON p.pid = d.pid WHERE d.id = $1",
+                )
+                .bind(&update.device_account_id)
+                .fetch_optional(&self.db)
+                .await;
+                let canonical_user = match canonical_user {
+                    Ok(Some(user_id)) => user_id,
+                    Ok(None)
+                        if baas_device_matches(
+                            &self.db,
+                            &update.user_id,
+                            &update.device_account_id,
+                        )
+                        .await =>
+                    {
+                        update.user_id.clone()
+                    }
+                    Ok(None) | Err(_) => {
+                        eprintln!(
+                            "penne-fro session={} rejected presence claimed_user={} device_account={} reason=device_not_linked",
+                            self.session_id, update.user_id, update.device_account_id
+                        );
+                        return;
+                    }
+                };
+                if canonical_user != update.user_id {
+                    eprintln!(
+                        "penne-fro session={} presence mapped claimed_user={} canonical_user={} device_account={}",
+                        self.session_id, update.user_id, canonical_user, update.device_account_id
+                    );
                 }
                 let friend_fields = update.extras.get("friends");
                 eprintln!(
@@ -131,7 +160,7 @@ impl FroSession {
                 let row: sqlx::Result<(DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
                     "INSERT INTO console_presence (baas_user_id, session_id, state, extras, updated_at, expires_at) VALUES ($1, $2, $3, $4, now(), now() + interval '90 seconds') ON CONFLICT (baas_user_id) DO UPDATE SET session_id = EXCLUDED.session_id, state = EXCLUDED.state, extras = EXCLUDED.extras, updated_at = now(), expires_at = EXCLUDED.expires_at RETURNING updated_at, logout_at",
                 )
-                .bind(&update.user_id)
+                .bind(&canonical_user)
                 .bind(self.session_id)
                 .bind(&update.state)
                 .bind(&update.extras)
@@ -142,22 +171,23 @@ impl FroSession {
                         eprintln!(
                             "penne-fro session={} user={} presence stored state={} updated_at={} expires_in_seconds=90",
                             self.session_id,
-                            update.user_id,
+                            canonical_user,
                             update.state,
                             updated_at.timestamp()
                         );
                         let presence = json!({
-                            "userId":update.user_id,"state":update.state,"extras":update.extras,
+                            "userId":canonical_user,"state":update.state,"extras":update.extras,
                             "pf":1,"updatedAt":updated_at.timestamp(),
                             "logoutAt":logout_at.map(|value| value.timestamp()).unwrap_or(0)
                         });
-                        self.active_users.insert(update.user_id.clone());
+                        self.active_users
+                            .insert(update.user_id.clone(), canonical_user.clone());
                         let receivers = self
                             .console
-                            .broadcast_presence(update.user_id.clone(), presence);
+                            .broadcast_presence(canonical_user.clone(), presence);
                         eprintln!(
                             "penne-fro session={} user={} presence broadcast receivers={}",
-                            self.session_id, update.user_id, receivers
+                            self.session_id, canonical_user, receivers
                         );
                         self.outgoing.push_back(wire::acknowledged(
                             now,
@@ -195,7 +225,11 @@ impl FroSession {
     }
 
     async fn receive_event(&mut self, event: PresenceEvent) {
-        if self.active_users.contains(&event.user_id) {
+        if self
+            .active_users
+            .values()
+            .any(|user| user == &event.user_id)
+        {
             eprintln!(
                 "penne-fro session={} user={} presence event skipped reason=self",
                 self.session_id, self.user_id
@@ -213,13 +247,14 @@ impl FroSession {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
         );
-        for recipient_id in &self.active_users {
+        for (recipient_id, canonical_user) in &self.active_users {
             let friendship: sqlx::Result<Option<(String, String)>> = sqlx::query_as(
-                "SELECT link.account_id, link.penne_id FROM penne_links link JOIN console_profiles recipient ON recipient.baas_user_id = link.baas_user_id JOIN console_profiles source ON source.baas_user_id = $2 JOIN friendships f ON f.pid_low = LEAST(source.pid, recipient.pid) AND f.pid_high = GREATEST(source.pid, recipient.pid) WHERE link.baas_user_id = $1 AND link.device_subject = $3 AND link.penne_id IS NOT NULL LIMIT 1",
+                "SELECT link.account_id, link.penne_id FROM penne_links link JOIN console_profiles recipient ON recipient.baas_user_id = $4 JOIN console_profiles source ON source.baas_user_id = $2 JOIN friendships f ON f.pid_low = LEAST(source.pid, recipient.pid) AND f.pid_high = GREATEST(source.pid, recipient.pid) WHERE link.baas_user_id = $1 AND link.device_subject = $3 AND link.penne_id IS NOT NULL LIMIT 1",
             )
             .bind(recipient_id)
             .bind(&event.user_id)
             .bind(&self.device_subject)
+            .bind(canonical_user)
             .fetch_optional(&self.db)
             .await;
             match friendship {
@@ -257,7 +292,7 @@ impl FroSession {
     }
 
     async fn close_presence(&self) {
-        for user_id in &self.active_users {
+        for user_id in self.active_users.values() {
             let row: sqlx::Result<Option<(Value, DateTime<Utc>)>> = sqlx::query_as(
             "UPDATE console_presence SET state = 'OFFLINE', logout_at = now(), updated_at = now(), expires_at = now() WHERE baas_user_id = $1 AND session_id = $2 RETURNING extras, logout_at",
         )
@@ -292,6 +327,31 @@ impl FroSession {
                     self.session_id, user_id
                 ),
             }
+        }
+    }
+
+    async fn refresh_presence(&self) {
+        if self.active_users.is_empty() {
+            return;
+        }
+        let users: Vec<&str> = self.active_users.values().map(String::as_str).collect();
+        match sqlx::query(
+            "UPDATE console_presence SET expires_at = now() + interval '90 seconds' WHERE session_id = $1 AND baas_user_id = ANY($2)",
+        )
+        .bind(self.session_id)
+        .bind(&users)
+        .execute(&self.db)
+        .await
+        {
+            Ok(result) => eprintln!(
+                "penne-fro session={} presence lease refreshed users={}",
+                self.session_id,
+                result.rows_affected()
+            ),
+            Err(err) => eprintln!(
+                "penne-fro session={} presence lease refresh failed: {err}",
+                self.session_id
+            ),
         }
     }
 }
@@ -381,7 +441,7 @@ pub(crate) async fn fro_stream(
         console,
         user_id,
         device_subject,
-        active_users: HashSet::new(),
+        active_users: HashMap::new(),
         session_id,
         heartbeat,
         received_frames: 0,
@@ -451,6 +511,7 @@ pub(crate) async fn fro_stream(
                     }
                 }
                 _ = session.heartbeat.tick() => {
+                    session.refresh_presence().await;
                     eprintln!("penne-fro session={} user={} heartbeat queued", session.session_id, session.user_id);
                     session.outgoing.push_back(wire::heartbeat(Utc::now().timestamp() as u64));
                 }
