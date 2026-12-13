@@ -36,8 +36,12 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "invalid NPNS token",
             ));
         }
-        let now = Utc::now().timestamp();
-        return Some( HttpResponse::Ok().json(json!({"userId":segments[2],"deviceAccountId":segments[3],"service":"npns","deviceToken":console.npns_token,"createdAt":now,"updatedAt":now,"deviceAttributes":{},"userAttributes":{}})));
+        return Some(HttpResponse::Ok().json(json!({
+            "userId": segments[2],
+            "deviceAccountId": segments[3],
+            "service": "npns",
+            "deviceToken": console.npns_token
+        })));
     }
     None
 }
