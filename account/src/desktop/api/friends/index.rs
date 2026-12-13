@@ -26,14 +26,13 @@ pub(crate) async fn list_friends(state: web::Data<State>, request: HttpRequest) 
             let desktop_status: i32 = row.get("status");
             let console_state: Option<String> = row.get("console_state");
             let console_extras: Option<Value> = row.get("console_extras");
+            let console_status = console_state.as_deref().zip(console_extras.as_ref())
+                .map(|(state, extras)| crate::console::console_presence_status(state, extras))
+                .unwrap_or(0);
             let use_console = console_seen.is_some_and(|seen| {
-                let console_online = matches!(console_state.as_deref(), Some("ONLINE" | "PLAYING"));
-                if console_online != (desktop_status > 0) {
-                    console_online
-                } else {
-                    desktop_expires_at.is_none_or(|expiry| expiry <= Utc::now())
-                        || desktop_seen.is_none_or(|desktop| seen >= desktop)
-                }
+                desktop_expires_at.is_none_or(|expiry| expiry <= Utc::now())
+                    || desktop_seen.is_none_or(|desktop| seen > desktop
+                        || (seen == desktop && console_status >= desktop_status))
             });
             let (status, app_id, app_detail, app_field, platform, last_seen) = if use_console {
                 let extras = console_extras.unwrap_or_default();
@@ -41,11 +40,7 @@ pub(crate) async fn list_friends(state: web::Data<State>, request: HttpRequest) 
                 let app_id = friends.and_then(|value| value.get("appInfo:appId")).and_then(Value::as_str).unwrap_or_default().to_owned();
                 let app_field = friends.and_then(|value| value.get("appField")).and_then(Value::as_str).map(crate::console::app_field_from_json).unwrap_or_default();
                 let app_detail = friends.and_then(|value| value.get("appField")).and_then(Value::as_str).and_then(|value| serde_json::from_str::<Value>(value).ok()).and_then(|value| value.get("sys_description").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
-                let status = match console_state.as_deref() {
-                    Some("ONLINE" | "PLAYING") if !app_id.is_empty() => 2,
-                    Some("ONLINE" | "PLAYING") => 1,
-                    _ => 0,
-                };
+                let status = console_status;
                 (status, app_id, app_detail, app_field, if status > 0 { "Switch" } else { "" }, console_seen)
             } else {
                 (desktop_status, row.get::<String,_>("app_id"), row.get::<String,_>("app_detail"), row.get::<Vec<u8>,_>("app_field"), if desktop_status > 0 { "Ryujinx" } else { "" }, desktop_seen)

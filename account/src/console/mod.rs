@@ -66,6 +66,7 @@ pub struct ConsoleState {
     dauth_public_key: Option<Arc<PublicKey>>,
     npns_token: String,
     presence_events: tokio::sync::broadcast::Sender<PresenceEvent>,
+    instance_id: Uuid,
 }
 
 #[derive(Clone)]
@@ -81,7 +82,7 @@ pub(crate) struct Identity {
     email: String,
     friend_code: String,
     na_id: String,
-    baas_user_id: String,
+    pub(crate) baas_user_id: String,
     nickname: String,
     mii: String,
     play_log: String,
@@ -143,6 +144,143 @@ impl ConsoleState {
             .unwrap_or(0)
     }
 
+    pub(crate) async fn publish_presence(
+        &self,
+        db: &PgPool,
+        user_id: String,
+        presence: Value,
+    ) -> sqlx::Result<usize> {
+        let effective = match identity_by_baas(db, &user_id).await {
+            Ok(Some(identity)) => match friend_presence(db, &identity).await {
+                Ok(Some(current)) => current,
+                Ok(None) => presence,
+                Err(err) => {
+                    eprintln!("presence lookup failed user={user_id}: {err}");
+                    presence
+                }
+            },
+            Ok(None) => presence,
+            Err(err) => {
+                eprintln!("presence identity lookup failed user={user_id}: {err}");
+                presence
+            }
+        };
+        let receivers = self.broadcast_presence(user_id.clone(), effective);
+        sqlx::query("SELECT pg_notify('mystiko_presence', $1)")
+            .bind(format!("{}:{user_id}", self.instance_id))
+            .execute(db)
+            .await?;
+        Ok(receivers)
+    }
+
+    pub(crate) fn start_presence_tasks(&self, db: PgPool) {
+        let console = self.clone();
+        let maintenance = self.clone();
+        let maintenance_db = db.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                interval.tick().await;
+                let expired_desktop: sqlx::Result<Vec<(i64, DateTime<Utc>)>> = sqlx::query_as(
+                    "UPDATE desktop_presence SET status = 0, app_id = '', app_detail = '', app_field = ''::bytea, updated_at = now(), expires_at = now() + interval '90 seconds' WHERE status > 0 AND expires_at <= now() RETURNING pid, updated_at",
+                )
+                .fetch_all(&maintenance_db)
+                .await;
+                match expired_desktop {
+                    Ok(rows) => {
+                        for (pid, updated_at) in rows {
+                            match identity(&maintenance_db, pid).await {
+                                Ok(Some(account)) => {
+                                    let user_id = account.baas_user_id;
+                                    let presence = desktop_presence_value(&user_id, 0, "", &[], updated_at);
+                                    if let Err(err) = maintenance.publish_presence(&maintenance_db, user_id, presence).await {
+                                        eprintln!("expired desktop presence notification failed pid={pid}: {err}");
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => eprintln!("expired desktop presence identity failed pid={pid}: {err}"),
+                            }
+                        }
+                    }
+                    Err(err) => eprintln!("expired desktop presence scan failed: {err}"),
+                }
+                let expired_console: sqlx::Result<Vec<(String, Value, DateTime<Utc>)>> = sqlx::query_as(
+                    "UPDATE console_presence SET state = 'OFFLINE', logout_at = now(), updated_at = now(), expires_at = now() + interval '90 seconds' WHERE state <> 'OFFLINE' AND expires_at <= now() RETURNING baas_user_id, extras, updated_at",
+                )
+                .fetch_all(&maintenance_db)
+                .await;
+                match expired_console {
+                    Ok(rows) => {
+                        for (user_id, extras, updated_at) in rows {
+                            let presence = json!({
+                                "userId":user_id,"state":"OFFLINE","extras":extras,"pf":1,
+                                "updatedAt":updated_at.timestamp(),"logoutAt":updated_at.timestamp()
+                            });
+                            if let Err(err) = maintenance.publish_presence(&maintenance_db, user_id.clone(), presence).await {
+                                eprintln!("expired console presence notification failed user={user_id}: {err}");
+                            }
+                        }
+                    }
+                    Err(err) => eprintln!("expired console presence scan failed: {err}"),
+                }
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let mut listener = match sqlx::postgres::PgListener::connect_with(&db).await {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        eprintln!("presence listener connect failed: {err}");
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    }
+                };
+                if let Err(err) = listener.listen("mystiko_presence").await {
+                    eprintln!("presence listener subscribe failed: {err}");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
+                loop {
+                    let notice = match listener.recv().await {
+                        Ok(notice) => notice,
+                        Err(err) => {
+                            eprintln!("presence listener receive failed: {err}");
+                            break;
+                        }
+                    };
+                    let Some((origin, user_id)) = notice.payload().split_once(':') else {
+                        continue;
+                    };
+                    if origin == console.instance_id.to_string() {
+                        continue;
+                    }
+                    let other = match identity_by_baas(&db, user_id).await {
+                        Ok(Some(other)) => other,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            eprintln!("presence listener identity lookup failed: {err}");
+                            continue;
+                        }
+                    };
+                    let presence = match friend_presence(&db, &other).await {
+                        Ok(Some(presence)) => presence,
+                        Ok(None) => json!({
+                            "userId":user_id,"state":"OFFLINE","pf":1,
+                            "updatedAt":Utc::now().timestamp(),"logoutAt":Utc::now().timestamp(),
+                            "extras":{"self":{},"favoriteFriends":{},"friends":{},"foaf":{},"everyone":{}}
+                        }),
+                        Err(err) => {
+                            eprintln!("presence listener lookup failed user={user_id}: {err}");
+                            continue;
+                        }
+                    };
+                    console.broadcast_presence(user_id.to_owned(), presence);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
+
     /// create a new ConsoleState
     pub fn new() -> io::Result<Self> {
         let path = env::var("MYSTIKO_BAAS_SIGNING_KEY_FILE")
@@ -178,6 +316,7 @@ impl ConsoleState {
             dauth_public_key,
             npns_token: format!("0009{}", hex::encode(&token_hash[..16])),
             presence_events: tokio::sync::broadcast::channel(128).0,
+            instance_id: Uuid::new_v4(),
         })
     }
 
@@ -847,6 +986,24 @@ pub(crate) fn desktop_presence_value(
     })
 }
 
+pub(crate) fn console_presence_status(state: &str, extras: &Value) -> i32 {
+    if state == "PLAYING" {
+        2
+    } else if state == "ONLINE" {
+        if extras
+            .pointer("/friends/appInfo:appId")
+            .and_then(Value::as_str)
+            .is_some_and(|app_id| !app_id.is_empty())
+        {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    }
+}
+
 async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<Value>> {
     let row: Option<(String, Value, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
         "SELECT state, extras, updated_at, logout_at FROM console_presence WHERE baas_user_id = $1 AND expires_at > now()",
@@ -860,9 +1017,16 @@ async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<V
     .bind(other.pid)
     .fetch_optional(db)
     .await?;
+    let prefer_desktop = match (&row, &desktop) {
+        (Some((state, extras, console_at, _)), Some((status, _, _, desktop_at))) => {
+            let console_status = console_presence_status(state, extras);
+            desktop_at > console_at || (desktop_at == console_at && *status > console_status)
+        }
+        _ => false,
+    };
     match (row, desktop) {
-        (Some((_, _, updated_at, _)), Some((status, app_id, app_field, desktop_at)))
-            if desktop_at > updated_at =>
+        (Some((_, _, _, _)), Some((status, app_id, app_field, desktop_at)))
+            if prefer_desktop =>
         {
             eprintln!(
                 "console-friend-presence resolved friend_pid={} user={} source=desktop status={} app_id={} updated_at={}",

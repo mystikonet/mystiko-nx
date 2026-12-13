@@ -186,13 +186,16 @@ impl FroSession {
                             .active_users
                             .insert(update.user_id.clone(), canonical_user.clone())
                             .is_none();
-                        let receivers = self
-                            .console
-                            .broadcast_presence(canonical_user.clone(), presence);
-                        eprintln!(
-                            "penne-fro session={} user={} presence broadcast receivers={}",
-                            self.session_id, canonical_user, receivers
-                        );
+                        match self.console.publish_presence(&self.db, canonical_user.clone(), presence).await {
+                            Ok(receivers) => eprintln!(
+                                "penne-fro session={} user={} presence broadcast local_receivers={}",
+                                self.session_id, canonical_user, receivers
+                            ),
+                            Err(err) => eprintln!(
+                                "penne-fro session={} user={} presence notification failed: {err}",
+                                self.session_id, canonical_user
+                            ),
+                        }
                         self.outgoing.push_back(wire::acknowledged(
                             now,
                             &update.user_id,
@@ -377,11 +380,16 @@ impl FroSession {
                         "userId":user_id,"state":"OFFLINE","extras":extras,
                         "pf":1,"updatedAt":logout_at.timestamp(),"logoutAt":logout_at.timestamp()
                     });
-                    let receivers = self.console.broadcast_presence(user_id.clone(), presence);
-                    eprintln!(
-                        "penne-fro session={} user={} offline presence broadcast receivers={}",
-                        self.session_id, user_id, receivers
-                    );
+                    match self.console.publish_presence(&self.db, user_id.clone(), presence).await {
+                        Ok(receivers) => eprintln!(
+                            "penne-fro session={} user={} offline presence broadcast local_receivers={}",
+                            self.session_id, user_id, receivers
+                        ),
+                        Err(err) => eprintln!(
+                            "penne-fro session={} user={} offline presence notification failed: {err}",
+                            self.session_id, user_id
+                        ),
+                    }
                 }
                 Ok(None) => eprintln!(
                     "penne-fro session={} user={} offline presence skipped reason=session_replaced_or_no_presence",

@@ -172,7 +172,7 @@ async fn requester(db: &PgPool, request: &HttpRequest) -> Result<Option<Account>
 
 pub(crate) async fn account_by_token(db: &PgPool, token: &str) -> sqlx::Result<Option<Account>> {
     let t_hash = token_hash(token);
-    println!("checking session revoke");
+    // println!("checking session revoke");
 
     let session_res =
         sqlx::query_as::<_, (i64, chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>)>(
@@ -185,10 +185,10 @@ pub(crate) async fn account_by_token(db: &PgPool, token: &str) -> sqlx::Result<O
     let pid = match session_res {
         Some((pid, expires_at, revoked_at)) => {
             if revoked_at.is_some() || expires_at <= Utc::now() {
-                println!("session revoked or expired");
+                // println!("session revoked or expired");
                 return Ok(None);
             }
-            println!("session found and active");
+            // println!("session found and active");
             pid
         }
         None => {
@@ -225,7 +225,7 @@ pub(crate) async fn account_by_token(db: &PgPool, token: &str) -> sqlx::Result<O
         return Ok(None);
     }
 
-    println!("fetching full account record");
+    // println!("fetching full account record");
     let account = sqlx::query_as::<_, Account>(
         "SELECT a.pid, a.username, a.email, a.password_hash, a.nex_password, a.friend_code, a.email_verified, a.disabled, a.account_level, a.mii_name FROM accounts a WHERE a.pid = $1",
     )
@@ -234,9 +234,9 @@ pub(crate) async fn account_by_token(db: &PgPool, token: &str) -> sqlx::Result<O
     .await?;
 
     if account.is_some() {
-        println!("full account record retrieved successfully");
+        // println!("full account record retrieved successfully");
     } else {
-        println!("account vanished between checks");
+        // println!("account vanished between checks");
     }
 
     Ok(account)
@@ -251,7 +251,7 @@ async fn issue_session(db: &PgPool, account: &Account) -> sqlx::Result<SessionRe
         .bind(Utc::now() + Duration::days(30))
         .execute(db)
         .await?;
-    eprintln!("Account session registered for pid={}", account.pid);
+    // eprintln!("Account session registered for pid={}", account.pid);
     Ok(SessionResponse {
         token,
         account: PublicAccount::from(account),
@@ -941,6 +941,7 @@ async fn main() -> std::io::Result<()> {
         .map_err(std::io::Error::other)?;
     let state = web::Data::new(State { db, internal_token });
     let console = web::Data::new(console::ConsoleState::new()?);
+    console.start_presence_tasks(state.db.clone());
     HttpServer::new(move || {
         App::new()
             .wrap(DefaultHeaders::new().add(("Cache-Control", "no-store")))
