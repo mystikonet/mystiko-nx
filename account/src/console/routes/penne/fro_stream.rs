@@ -13,6 +13,7 @@ struct FroSession {
     db: PgPool,
     console: web::Data<ConsoleState>,
     user_id: String,
+    penne_id: String,
     device_subject: String,
     active_users: HashMap<String, String>,
     session_id: Uuid,
@@ -82,10 +83,11 @@ impl FroSession {
                     return;
                 };
                 let linked: sqlx::Result<bool> = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM penne_links WHERE baas_user_id = $1 AND device_subject = $2)",
+                    "SELECT EXISTS(SELECT 1 FROM penne_links WHERE baas_user_id = $1 AND device_subject = $2 AND penne_id = $3)",
                 )
                 .bind(&update.user_id)
                 .bind(&self.device_subject)
+                .bind(&self.penne_id)
                 .fetch_one(&self.db)
                 .await;
                 if !matches!(linked, Ok(true)) {
@@ -263,12 +265,13 @@ impl FroSession {
         event: &PresenceEvent,
     ) {
         let friendship: sqlx::Result<Option<(String, String)>> = sqlx::query_as(
-                "SELECT link.account_id, link.penne_id FROM penne_links link JOIN console_profiles recipient ON recipient.baas_user_id = $4 JOIN console_profiles source ON source.baas_user_id = $2 JOIN friendships f ON f.pid_low = LEAST(source.pid, recipient.pid) AND f.pid_high = GREATEST(source.pid, recipient.pid) WHERE link.baas_user_id = $1 AND link.device_subject = $3 AND link.penne_id IS NOT NULL LIMIT 1",
+                "SELECT link.account_id, link.penne_id FROM penne_links link JOIN console_profiles recipient ON recipient.baas_user_id = $4 JOIN console_profiles source ON source.baas_user_id = $2 JOIN friendships f ON f.pid_low = LEAST(source.pid, recipient.pid) AND f.pid_high = GREATEST(source.pid, recipient.pid) WHERE link.baas_user_id = $1 AND link.device_subject = $3 AND link.penne_id = $5 LIMIT 1",
             )
             .bind(recipient_id)
             .bind(&event.user_id)
             .bind(&self.device_subject)
             .bind(canonical_user)
+            .bind(&self.penne_id)
             .fetch_optional(&self.db)
             .await;
         match friendship {
@@ -459,7 +462,7 @@ pub(crate) async fn fro_stream(
         return json_error(actix_web::http::StatusCode::UNAUTHORIZED, "ticket required");
     };
     let linked: sqlx::Result<Option<(String, String, String, String)>> = sqlx::query_as(
-        "SELECT t.baas_user_id, t.penne_id, l.account_id, l.device_subject FROM penne_tickets t JOIN penne_links l ON l.penne_id = t.penne_id AND l.baas_user_id = t.baas_user_id WHERE t.ticket_hash = $1 AND t.expires_at > now()",
+        "SELECT l.baas_user_id, t.penne_id, l.account_id, t.device_subject FROM penne_tickets t JOIN penne_links l ON l.penne_id = t.penne_id AND l.device_subject = t.device_subject WHERE t.ticket_hash = $1 AND t.expires_at > now() LIMIT 1",
     )
     .bind(token_hash(ticket))
     .fetch_optional(&state.db)
@@ -502,6 +505,7 @@ pub(crate) async fn fro_stream(
         events: console.presence_events.subscribe(),
         console,
         user_id,
+        penne_id,
         device_subject,
         active_users: HashMap::new(),
         session_id,

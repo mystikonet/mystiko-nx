@@ -26,9 +26,23 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "penne id required",
             ));
         };
+        let Some(device_subject) = device_bearer(ctx.request)
+            .and_then(|token| ctx.console.verify_dauth_device(token))
+            .and_then(|claims| claims.get("sub").and_then(Value::as_str).map(str::to_owned))
+        else {
+            eprintln!(
+                "penne-val login_tickets rejected penne_id={} reason=invalid_device_token",
+                penne_id
+            );
+            return Some(json_error(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                "invalid device token",
+            ));
+        };
         let linked: sqlx::Result<Option<(String,)>> =
-            sqlx::query_as("SELECT baas_user_id FROM penne_links WHERE penne_id = $1")
+            sqlx::query_as("SELECT baas_user_id FROM penne_links WHERE penne_id = $1 AND device_subject = $2 LIMIT 1")
                 .bind(penne_id)
+                .bind(&device_subject)
                 .fetch_optional(ctx.db)
                 .await;
         let user_id = match linked {
@@ -41,8 +55,8 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
             Ok(None) => {
                 eprintln!(
-                    "penne-val login_tickets rejected penne_id={} reason=link_not_found",
-                    penne_id
+                    "penne-val login_tickets rejected penne_id={} device_subject={} reason=link_not_found",
+                    penne_id, device_subject
                 );
                 return Some(json_error(
                     actix_web::http::StatusCode::UNAUTHORIZED,
@@ -69,8 +83,8 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         {
             eprintln!("penne-val login_tickets cleanup failed: {err}");
         }
-        if let Err(err) = sqlx::query("INSERT INTO penne_tickets (ticket_hash, penne_id, baas_user_id, expires_at) VALUES ($1, $2, $3, now() + interval '4 days')")
-            .bind(token_hash(&ticket)).bind(penne_id).bind(&user_id).execute(ctx.db).await
+        if let Err(err) = sqlx::query("INSERT INTO penne_tickets (ticket_hash, penne_id, baas_user_id, device_subject, expires_at) VALUES ($1, $2, $3, $4, now() + interval '4 days')")
+            .bind(token_hash(&ticket)).bind(penne_id).bind(&user_id).bind(&device_subject).execute(ctx.db).await
         {
             eprintln!("penne-val login_tickets storage failed penne_id={} user={}: {err}", penne_id, user_id);
             return Some(json_error(actix_web::http::StatusCode::INTERNAL_SERVER_ERROR, "penne unavailable"));
