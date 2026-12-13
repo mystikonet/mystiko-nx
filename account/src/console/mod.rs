@@ -96,6 +96,24 @@ fn random_token(size: usize) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+fn random_alphanumeric_token(size: usize) -> io::Result<String> {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut result = String::with_capacity(size);
+    let mut bytes = [0_u8; 64];
+    while result.len() < size {
+        SysRng.try_fill_bytes(&mut bytes).map_err(|_| io::Error::other("system RNG unavailable??"))?;
+        for &byte in &bytes {
+            if byte < 248 {
+                result.push(ALPHABET[(byte % 62) as usize] as char);
+                if result.len() == size {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }

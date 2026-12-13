@@ -20,7 +20,15 @@ pub(crate) async fn baas_register(
     }
     let did = hex::encode(&Uuid::new_v4().as_bytes()[..8]);
     let baas_user_id = hex::encode(&Uuid::new_v4().as_bytes()[..8]);
-    let password = random_token(30);
+    let password = match random_alphanumeric_token(40) {
+        Ok(password) => password,
+        Err(_) => {
+            return json_error(
+                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "device creation failed",
+            );
+        }
+    };
     let password_copy = password.clone();
     let password_hash = match web::block(move || hash(password_copy, DEFAULT_COST)).await {
         Ok(Ok(value)) => value,
