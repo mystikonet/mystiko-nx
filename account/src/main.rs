@@ -294,6 +294,36 @@ fn canonical_friend_code(value: &str) -> String {
     }
 }
 
+pub(crate) async fn ensure_switch_profile(
+    db: &PgPool,
+    pid: i64,
+) -> sqlx::Result<Option<(String, String)>> {
+    let (username, wiiu_mii_name, wiiu_mii): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT a.username, w.mii_name, w.mii_data FROM identity.accounts a LEFT JOIN wiiu.user_profiles w ON w.pid = a.pid WHERE a.pid = $1")
+            .bind(pid)
+            .fetch_one(db)
+            .await?;
+    let mii_name = wiiu_mii_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| username.clone());
+    let mii = wiiu_mii
+        .map(|data| data.chars().filter(|character| !character.is_ascii_whitespace()).collect::<String>())
+        .filter(|data| {
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .is_ok_and(|bytes| bytes.len() == 96)
+        })
+        .unwrap_or_default();
+    let profile = serde_json::json!({"name":username,"image":"","mii":mii});
+    let result = sqlx::query("INSERT INTO switch.account_profiles(pid, friend_code, mii_name, profile) VALUES ($1, lpad($1::text, 12, '0'), $2, $3) ON CONFLICT (pid) DO NOTHING")
+        .bind(pid)
+        .bind(&mii_name)
+        .bind(profile)
+        .execute(db)
+        .await?;
+    Ok((result.rows_affected() == 1).then_some((mii_name, mii)))
+}
+
 #[post("/v1/accounts")]
 async fn register(state: web::Data<State>, body: web::Json<RegisterRequest>) -> impl Responder {
     let username = body.username.trim();
@@ -433,7 +463,7 @@ async fn login(state: web::Data<State>, body: web::Json<LoginRequest>) -> impl R
     .bind(body.email.trim())
     .fetch_optional(&state.db)
     .await;
-    let account = match account {
+    let mut account = match account {
         Ok(Some(account)) => account,
         Ok(None) => {
             eprintln!("account sign-in failed: account missing or banned");
@@ -479,6 +509,17 @@ async fn login(state: web::Data<State>, body: web::Json<LoginRequest>) -> impl R
     }
     if account.disabled {
         return error(actix_web::http::StatusCode::FORBIDDEN, "account disabled");
+    }
+    match ensure_switch_profile(&state.db, account.pid).await {
+        Ok(Some((mii_name, _))) => account.mii_name = mii_name,
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("account sign-in profile creation failed: {err}");
+            return error(
+                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "profile creation failed",
+            );
+        }
     }
     match issue_session(&state.db, &account).await {
         Ok(session) => HttpResponse::Ok().json(session),

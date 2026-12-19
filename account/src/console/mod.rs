@@ -511,8 +511,16 @@ fn vermillion_device_id(console: &ConsoleState, request: &HttpRequest) -> String
 }
 
 pub(crate) async fn identity(db: &PgPool, pid: i64) -> sqlx::Result<Option<Identity>> {
-    sqlx::query("INSERT INTO console_profiles (pid, na_id, baas_user_id) VALUES ($1, lpad(to_hex($1::bigint), 16, '0'), lpad(to_hex($1::bigint + 1152921504606846976), 16, '0')) ON CONFLICT (pid) DO NOTHING")
-        .bind(pid).execute(db).await?;
+    let created_profile = crate::ensure_switch_profile(db, pid).await?;
+    let new_profile = created_profile.is_some();
+    let (nickname, mii): (String, Option<String>) = sqlx::query_as(
+        "SELECT mii_name, profile->>'mii' FROM switch.account_profiles WHERE pid = $1",
+    )
+    .bind(pid)
+    .fetch_one(db)
+    .await?;
+    sqlx::query("INSERT INTO console_profiles (pid, na_id, baas_user_id, nickname, mii) VALUES ($1, lpad(to_hex($1::bigint), 16, '0'), lpad(to_hex($1::bigint + 1152921504606846976), 16, '0'), $2, $3) ON CONFLICT (pid) DO UPDATE SET nickname = CASE WHEN console_profiles.nickname = '' THEN EXCLUDED.nickname ELSE console_profiles.nickname END, mii = CASE WHEN console_profiles.mii = '' THEN EXCLUDED.mii ELSE console_profiles.mii END WHERE $4 AND ((console_profiles.nickname = '' AND EXCLUDED.nickname <> '') OR (console_profiles.mii = '' AND EXCLUDED.mii <> ''))")
+        .bind(pid).bind(nickname).bind(mii.unwrap_or_default()).bind(new_profile).execute(db).await?;
     sqlx::query_as::<_, Identity>("SELECT a.pid, a.username, a.email, a.friend_code, p.na_id, p.baas_user_id, p.nickname, p.mii, p.play_log, p.nx_account, p.avatar_id, p.avatar_updated_at FROM accounts a JOIN console_profiles p ON p.pid = a.pid WHERE a.pid = $1 AND NOT a.disabled AND NOT EXISTS (SELECT 1 FROM account_bans b WHERE b.pid = a.pid)")
         .bind(pid).fetch_optional(db).await
 }
