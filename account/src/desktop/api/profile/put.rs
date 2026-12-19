@@ -20,7 +20,7 @@ pub(crate) async fn update_profile(
         return error(StatusCode::BAD_REQUEST, "invalid profile");
     }
     let value = json!({"name": if name.is_empty() { &account.username } else { name }, "image": image, "mii": mii});
-    match sqlx::query("UPDATE accounts SET profile = $1, mii_name = $2 WHERE pid = $3")
+    match sqlx::query("INSERT INTO switch.account_profiles(pid, friend_code, profile, mii_name) VALUES ($3, lpad($3::text, 12, '0'), $1, $2) ON CONFLICT (pid) DO UPDATE SET profile = EXCLUDED.profile, mii_name = EXCLUDED.mii_name")
         .bind(&value)
         .bind(if name.is_empty() {
             &account.username

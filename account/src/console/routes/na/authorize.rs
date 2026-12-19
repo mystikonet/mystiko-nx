@@ -48,6 +48,7 @@ pub(crate) async fn authorize(
         match result {
             Ok(Some(account)) => {
                 let password_hash = account.password_hash.clone();
+                let password = crate::password_digest(account.pid, &password);
                 match web::block(move || verify(password, &password_hash)).await {
                     Ok(Ok(true)) => Some(account),
                     _ => None,

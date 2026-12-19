@@ -260,7 +260,7 @@ async fn issue_session(db: &PgPool, account: &Account) -> sqlx::Result<SessionRe
 
 fn valid_username(value: &str) -> bool {
     let len = value.chars().count();
-    (3..=24).contains(&len)
+    (3..=16).contains(&len)
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -270,6 +270,14 @@ fn new_nex_password() -> String {
     let mut bytes = [0u8; 12];
     let _ = SysRng.try_fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn password_digest(pid: i64, password: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update((pid as i32).to_le_bytes());
+    digest.update([0x02, 0x65, 0x43, 0x46]);
+    digest.update(password.as_bytes());
+    hex::encode(digest.finalize())
 }
 
 fn canonical_friend_code(value: &str) -> String {
@@ -300,13 +308,6 @@ async fn register(state: web::Data<State>, body: web::Json<RegisterRequest>) -> 
             "invalid account fields",
         );
     }
-    let password = body.password.clone();
-    let Ok(Ok(password_hash)) = web::block(move || hash(password, DEFAULT_COST)).await else {
-        return error(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "password hashing failed",
-        );
-    };
     let mut transaction = match state.db.begin().await {
         Ok(value) => value,
         Err(_) => {
@@ -316,7 +317,7 @@ async fn register(state: web::Data<State>, body: web::Json<RegisterRequest>) -> 
             );
         }
     };
-    if let Err(err) = sqlx::query("SELECT pg_advisory_xact_lock(1800000000)")
+    if let Err(err) = sqlx::query("SELECT pg_advisory_xact_lock(2000)")
         .execute(&mut *transaction)
         .await
     {
@@ -326,17 +327,7 @@ async fn register(state: web::Data<State>, body: web::Json<RegisterRequest>) -> 
             "database unavailable",
         );
     }
-    if let Err(err) = sqlx::query("SELECT setval('account_pid_seq', GREATEST((SELECT last_value FROM account_pid_seq), COALESCE((SELECT max(pid) FROM accounts), 1800000000)), true)")
-        .execute(&mut *transaction)
-        .await
-    {
-        eprintln!("account registration PID sequence sync failed: {err}");
-        return error(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "database unavailable",
-        );
-    }
-    let pid: i64 = match sqlx::query_scalar("SELECT nextval('account_pid_seq')")
+    let pid: i64 = match sqlx::query_scalar("SELECT identity.next_pid()")
         .fetch_one(&mut *transaction)
         .await
     {
@@ -350,19 +341,43 @@ async fn register(state: web::Data<State>, body: web::Json<RegisterRequest>) -> 
     };
     let friend_code = format!("{pid:012}");
     let nex_password = new_nex_password();
-    let result = sqlx::query_as::<_, Account>(
-        "INSERT INTO accounts (pid, username, email, password_hash, nex_password, friend_code) VALUES ($1, $2, $3, $4, $5, $6) RETURNING pid, username, email, password_hash, nex_password, friend_code, email_verified, disabled, account_level, mii_name",
+    let password = password_digest(pid, &body.password);
+    let Ok(Ok(password_hash)) = web::block(move || hash(password, DEFAULT_COST)).await else {
+        return error(
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "password hashing failed",
+        );
+    };
+    let result = sqlx::query(
+        "INSERT INTO identity.accounts (pid, username, email, password_hash, nex_password) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(pid)
     .bind(username)
     .bind(email)
     .bind(password_hash)
     .bind(nex_password)
-    .bind(friend_code)
-    .fetch_one(&mut *transaction)
+    .execute(&mut *transaction)
     .await;
     let account = match result {
-        Ok(value) => value,
+        Ok(_) => {
+            if sqlx::query("INSERT INTO switch.account_profiles (pid, friend_code) VALUES ($1, $2)")
+                .bind(pid)
+                .bind(friend_code)
+                .execute(&mut *transaction)
+                .await
+                .is_err()
+            {
+                return error(
+                    actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "profile creation failed",
+                );
+            }
+            match sqlx::query_as::<_, Account>("SELECT pid, username, email, password_hash, nex_password, friend_code, email_verified, disabled, account_level, mii_name FROM accounts WHERE pid = $1")
+                .bind(pid).fetch_one(&mut *transaction).await {
+                Ok(value) => value,
+                Err(_) => return error(actix_web::http::StatusCode::INTERNAL_SERVER_ERROR, "account lookup failed"),
+            }
+        }
         Err(sqlx::Error::Database(ref db_error)) if db_error.is_unique_violation() => {
             let constraint = db_error.constraint().unwrap_or_default();
             match constraint {
@@ -437,6 +452,7 @@ async fn login(state: web::Data<State>, body: web::Json<LoginRequest>) -> impl R
     };
     let password = body.password.clone();
     let password_hash = account.password_hash.clone();
+    let password = password_digest(account.pid, &password);
     match web::block(move || verify(password, &password_hash)).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
@@ -930,13 +946,28 @@ async fn main() -> std::io::Result<()> {
         "MYSTIKO_INTERNAL_TOKEN must be at least 32 bytes"
     );
     let listen = env::var("MYSTIKO_ACCOUNT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
-    let db = PgPoolOptions::new()
-        .max_connections(10)
+    // this is a stupid way of doing it but it works, okay?
+    let migration_db = PgPoolOptions::new()
+        .max_connections(1)
         .connect(&database_url)
         .await
         .map_err(std::io::Error::other)?;
     sqlx::migrate!("./migrations")
-        .run(&db)
+        .run(&migration_db)
+        .await
+        .map_err(std::io::Error::other)?;
+    migration_db.close().await;
+    let db = PgPoolOptions::new()
+        .max_connections(10)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path TO switch, identity, public")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url)
         .await
         .map_err(std::io::Error::other)?;
     let state = web::Data::new(State { db, internal_token });

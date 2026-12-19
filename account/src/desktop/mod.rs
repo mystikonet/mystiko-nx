@@ -1,6 +1,6 @@
 use super::{
-    Account, State, error, internal_allowed, issue_session, new_nex_password, requester,
-    valid_title_id, valid_username,
+    Account, State, error, internal_allowed, issue_session, new_nex_password, password_digest,
+    requester, valid_title_id, valid_username,
 };
 use actix_web::http::StatusCode;
 use actix_web::{HttpRequest, HttpResponse, web};

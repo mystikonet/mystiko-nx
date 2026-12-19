@@ -7,29 +7,18 @@ pub(crate) async fn guest(state: web::Data<State>, body: web::Json<Value>) -> Ht
     }
     let mut random = [0u8; 32];
     let _ = SysRng.try_fill_bytes(&mut random);
-    let password_hash =
-        match web::block(move || bcrypt::hash(hex::encode(random), bcrypt::DEFAULT_COST)).await {
-            Ok(Ok(value)) => value,
-            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "account creation failed"),
-            Ok(Err(_)) => {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "account creation failed");
-            }
-        };
     let mut tx = match state.db.begin().await {
         Ok(value) => value,
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"),
     };
-    if sqlx::query("SELECT pg_advisory_xact_lock(1800000000)")
+    if sqlx::query("SELECT pg_advisory_xact_lock(2000)")
         .execute(&mut *tx)
         .await
         .is_err()
     {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable");
     }
-    if sqlx::query("SELECT setval('account_pid_seq', GREATEST((SELECT last_value FROM account_pid_seq), COALESCE((SELECT max(pid) FROM accounts), 1800000000)), true)").execute(&mut *tx).await.is_err() {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable");
-    }
-    let pid: i64 = match sqlx::query_scalar("SELECT nextval('account_pid_seq')")
+    let pid: i64 = match sqlx::query_scalar("SELECT identity.next_pid()")
         .fetch_one(&mut *tx)
         .await
     {
@@ -37,13 +26,28 @@ pub(crate) async fn guest(state: web::Data<State>, body: web::Json<Value>) -> Ht
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable"),
     };
     let email = format!("guest-{pid}@mystiko.invalid");
-    let account = sqlx::query_as::<_, Account>(
-        "INSERT INTO accounts (pid, username, email, password_hash, nex_password, friend_code, is_guest, profile) VALUES ($1,$2,$3,$4,$5,$6,true,$7) RETURNING pid, username, email, password_hash, nex_password, friend_code, email_verified, disabled, account_level, mii_name")
+    let password = password_digest(pid, &hex::encode(random));
+    let password_hash = match web::block(move || bcrypt::hash(password, bcrypt::DEFAULT_COST)).await
+    {
+        Ok(Ok(value)) => value,
+        _ => return error(StatusCode::INTERNAL_SERVER_ERROR, "account creation failed"),
+    };
+    let account = sqlx::query("INSERT INTO identity.accounts (pid, username, email, password_hash, nex_password) VALUES ($1,$2,$3,$4,$5)")
         .bind(pid).bind(username).bind(email).bind(password_hash).bind(new_nex_password())
-        .bind(format!("{pid:012}")).bind(json!({"name":username,"image":"","mii":""}))
-        .fetch_one(&mut *tx).await;
+        .execute(&mut *tx).await;
     let account = match account {
-        Ok(value) => value,
+        Ok(_) => {
+            if sqlx::query("INSERT INTO switch.account_profiles (pid, friend_code, is_guest, profile) VALUES ($1,$2,true,$3)")
+                .bind(pid).bind(format!("{pid:012}")).bind(json!({"name":username,"image":"","mii":""}))
+                .execute(&mut *tx).await.is_err() {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "account creation failed");
+            }
+            match sqlx::query_as::<_, Account>("SELECT pid, username, email, password_hash, nex_password, friend_code, email_verified, disabled, account_level, mii_name FROM accounts WHERE pid = $1")
+                .bind(pid).fetch_one(&mut *tx).await {
+                Ok(value) => value,
+                Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "account creation failed"),
+            }
+        }
         Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
             return error(StatusCode::CONFLICT, "username already exists");
         }
