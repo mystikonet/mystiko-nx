@@ -751,6 +751,7 @@ async fn accept_friend_request(
 #[post("/v1/internal/identity/validate")]
 async fn validate_identity(
     state: web::Data<State>,
+    console: web::Data<console::ConsoleState>,
     request: HttpRequest,
     body: web::Json<ValidateRequest>,
 ) -> impl Responder {
@@ -760,7 +761,7 @@ async fn validate_identity(
             "internal credential required",
         );
     }
-    match account_by_token(&state.db, &body.token).await {
+    match console::account_from_nex_token(&state.db, &console, &body.token).await {
         Ok(Some(account)) => HttpResponse::Ok().json(PublicAccount::from(&account)),
         Ok(None) => error(actix_web::http::StatusCode::UNAUTHORIZED, "invalid session"),
         Err(_) => error(
