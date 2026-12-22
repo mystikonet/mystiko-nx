@@ -618,12 +618,21 @@ pub(crate) async fn fro_stream(
     console: web::Data<ConsoleState>,
 ) -> HttpResponse {
     let hostname = host(&request);
+    let advertised = super::frontline();
+    let headers = request.headers();
+    eprintln!(
+        "penne-fro ingress http={:?} method={} host={:?} advertised={:?} forwarded_host_present={} authorization_present={}",
+        request.version(), request.method(), hostname, advertised,
+        headers.contains_key("x-forwarded-host") || headers.contains_key("forwarded"),
+        headers.contains_key("authorization"),
+    );
     if request.method() != Method::POST
-        || !(hostname == super::frontline()
+        || !(hostname == advertised
             || (hostname.starts_with("fro-")
                 && (hostname.ends_with(".hac.lp1.penne.srv.nintendo.net")
                     || hostname.ends_with(".hac.lp1.penne.srv.mystiko.ink"))))
     {
+        eprintln!("penne-fro rejected status=404 reason=unexpected_host_or_method host={hostname:?}");
         return HttpResponse::NotFound().finish();
     }
     super::log_diagnostics(&request);

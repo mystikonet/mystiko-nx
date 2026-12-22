@@ -182,6 +182,14 @@ impl ConsoleState {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
             loop {
                 interval.tick().await;
+                if let Err(err) = sqlx::query(
+                    "UPDATE npln_presences SET playing=false WHERE playing AND expires_at<=now()",
+                )
+                .execute(&maintenance_db)
+                .await
+                {
+                    eprintln!("expired NPLN presence scan failed: {err}");
+                }
                 let expired_desktop: sqlx::Result<Vec<(i64, DateTime<Utc>)>> = sqlx::query_as(
                     "UPDATE desktop_presence SET status = 0, app_id = '', app_detail = '', app_field = ''::bytea, updated_at = now(), expires_at = now() + interval '90 seconds' WHERE status > 0 AND expires_at <= now() RETURNING pid, updated_at",
                 )
@@ -255,7 +263,15 @@ impl ConsoleState {
                     if origin == console.instance_id.to_string() {
                         continue;
                     }
-                    let other = match identity_by_baas(&db, user_id).await {
+                    let lookup = if origin == "npln" {
+                        let Ok(pid) = user_id.parse::<i64>() else {
+                            continue;
+                        };
+                        identity(&db, pid).await
+                    } else {
+                        identity_by_baas(&db, user_id).await
+                    };
+                    let other = match lookup {
                         Ok(Some(other)) => other,
                         Ok(None) => continue,
                         Err(err) => {
@@ -263,6 +279,7 @@ impl ConsoleState {
                             continue;
                         }
                     };
+                    let user_id = &other.baas_user_id;
                     let presence = match friend_presence(&db, &other).await {
                         Ok(Some(presence)) => presence,
                         Ok(None) => json!({
@@ -1015,6 +1032,16 @@ pub(crate) fn console_presence_status(state: &str, extras: &Value) -> i32 {
     }
 }
 
+pub(crate) fn use_npln_presence(
+    game: &str,
+    started: DateTime<Utc>,
+    current: Option<(&str, DateTime<Utc>)>,
+) -> bool {
+    current.is_none_or(|(app, at)| {
+        app.is_empty() || (!app.eq_ignore_ascii_case(game) && at < started)
+    })
+}
+
 async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<Value>> {
     let row: Option<(String, Value, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
         "SELECT state, extras, updated_at, logout_at FROM console_presence WHERE baas_user_id = $1 AND expires_at > now()",
@@ -1035,6 +1062,30 @@ async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<V
         }
         _ => false,
     };
+    let game: Option<(String, DateTime<Utc>)> =
+        sqlx::query_as("SELECT app_id,updated_at FROM npln_playing WHERE pid=$1")
+                .bind(other.pid)
+                .fetch_optional(db)
+                .await?;
+    if let Some((app_id, started)) = game {
+        let current = if prefer_desktop || row.is_none() {
+            desktop.as_ref().and_then(|(status, app, _, at)| {
+                (*status > 0).then_some((app.as_str(), *at))
+            })
+        } else {
+            row.as_ref().and_then(|(state, extras, at, _)| {
+                if console_presence_status(state, extras) == 0 {
+                    return None;
+                }
+                Some((extras.pointer("/friends/appInfo:appId")?.as_str()?, *at))
+            })
+        };
+        if use_npln_presence(&app_id, started, current) {
+            return Ok(Some(desktop_presence_value(
+                &other.baas_user_id, 2, &app_id, &[], started,
+            )));
+        }
+    }
     match (row, desktop) {
         (Some((_, _, _, _)), Some((status, app_id, app_field, desktop_at)))
             if prefer_desktop =>
