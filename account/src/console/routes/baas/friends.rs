@@ -14,7 +14,7 @@ pub(crate) async fn friends(db: &PgPool, caller: &Identity, count: usize) -> Htt
     let row_count = pids.len();
     let etag = friend_list_etag(&caller.baas_user_id, &pids);
     let mut items = Vec::new();
-    for (pid, created_at, favorite) in pids {
+    for (pid, created_at, favorite, online_notification) in pids {
         match identity(db, pid).await {
             Ok(Some(other)) => {
                 let presence = match friend_presence(db, &other).await {
@@ -31,7 +31,12 @@ pub(crate) async fn friends(db: &PgPool, caller: &Identity, count: usize) -> Htt
                     }
                 };
                 items.push(friend_object(
-                    caller, &other, created_at, favorite, presence,
+                    caller,
+                    &other,
+                    created_at,
+                    favorite,
+                    online_notification,
+                    presence,
                 ));
             }
             Ok(None) => {

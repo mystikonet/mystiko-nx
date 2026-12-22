@@ -3,7 +3,7 @@
 use actix_web::{HttpRequest, HttpResponse, http::Method, post, web};
 use base64::{
     Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use bcrypt::{DEFAULT_COST, hash, verify};
 use chrono::{DateTime, Duration, Utc};
@@ -65,6 +65,7 @@ pub struct ConsoleState {
     redirect_uris: Vec<String>,
     dauth_public_key: Option<Arc<PublicKey>>,
     npns_token: String,
+    penne_hub: Arc<routes::penne::delivery::Hub>,
     presence_events: tokio::sync::broadcast::Sender<PresenceEvent>,
     instance_id: Uuid,
 }
@@ -315,6 +316,7 @@ impl ConsoleState {
                 .collect(),
             dauth_public_key,
             npns_token: format!("0009{}", hex::encode(&token_hash[..16])),
+            penne_hub: Arc::default(),
             presence_events: tokio::sync::broadcast::channel(128).0,
             instance_id: Uuid::new_v4(),
         })
@@ -488,10 +490,10 @@ fn penne_connection_params() -> Value {
         "awake":{"count":2,"disable":false,"idle":60,"interval":10},
         "ignore_rst":true,
         "retry_count":2,
-        "rtt_max":1000,
+        "rtt_max":300,
         "sleep":{"count":1440,"disable":true,"idle":60,"interval":10},
         "wait_sec":3600,
-        "wowl_timeout":200
+        "wowl_timeout":410
     })
 }
 
@@ -903,6 +905,7 @@ fn friend_object(
     other: &Identity,
     created_at: DateTime<Utc>,
     favorite: bool,
+    online_notification: bool,
     presence: Option<Value>,
 ) -> Value {
     let mut friend = user_object(other, &other.baas_user_id);
@@ -922,7 +925,7 @@ fn friend_object(
         "etag":format!("\"{etag}\""),"createdAt":created_at.timestamp(),
         "updatedAt":created_at.timestamp(),
         "channels":{"FRIEND_CODE":{"authorizedAt":created_at.timestamp()}},
-        "isFavorite":favorite,"friendNote":""
+        "isFavorite":favorite,"onlineNotification":online_notification,"friendNote":""
     })
 }
 
@@ -1097,20 +1100,20 @@ async fn friend_presence(db: &PgPool, other: &Identity) -> sqlx::Result<Option<V
     }
 }
 
-async fn friend_rows(db: &PgPool, pid: i64) -> sqlx::Result<Vec<(i64, DateTime<Utc>, bool)>> {
-    sqlx::query_as("SELECT CASE WHEN f.pid_low = $1 THEN f.pid_high ELSE f.pid_low END, f.created_at, EXISTS(SELECT 1 FROM console_friend_favorites v WHERE v.owner_pid = $1 AND v.friend_pid = CASE WHEN f.pid_low = $1 THEN f.pid_high ELSE f.pid_low END) FROM friendships f WHERE f.pid_low = $1 OR f.pid_high = $1 ORDER BY f.created_at DESC")
+async fn friend_rows(db: &PgPool, pid: i64) -> sqlx::Result<Vec<(i64, DateTime<Utc>, bool, bool)>> {
+    sqlx::query_as("SELECT CASE WHEN f.pid_low = $1 THEN f.pid_high ELSE f.pid_low END, f.created_at, EXISTS(SELECT 1 FROM console_friend_favorites v WHERE v.owner_pid = $1 AND v.friend_pid = CASE WHEN f.pid_low = $1 THEN f.pid_high ELSE f.pid_low END), NOT EXISTS(SELECT FROM penne_muted_presence m WHERE m.recipient_pid=$1 AND m.source_pid=CASE WHEN f.pid_low=$1 THEN f.pid_high ELSE f.pid_low END) FROM friendships f WHERE f.pid_low = $1 OR f.pid_high = $1 ORDER BY f.created_at DESC")
         .bind(pid).fetch_all(db).await
 }
 
-fn friend_list_etag(caller_id: &str, rows: &[(i64, DateTime<Utc>, bool)]) -> String {
+fn friend_list_etag(caller_id: &str, rows: &[(i64, DateTime<Utc>, bool, bool)]) -> String {
     let mut digest = Sha256::new();
     digest.update(caller_id.as_bytes());
     let mut sorted: Vec<_> = rows.iter().collect();
-    sorted.sort_by_key(|(pid, _, _)| pid);
-    for (pid, created_at, favorite) in sorted {
+    sorted.sort_by_key(|(pid, _, _, _)| pid);
+    for (pid, created_at, favorite, online_notification) in sorted {
         digest.update(pid.to_be_bytes());
         digest.update(created_at.timestamp_micros().to_be_bytes());
-        digest.update([u8::from(*favorite)]);
+        digest.update([u8::from(*favorite),u8::from(*online_notification)]);
     }
     format!("\"{}\"", hex::encode(&digest.finalize()[..8]))
 }

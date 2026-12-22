@@ -1,316 +1,133 @@
-// penne frontend stream: basically delivers presence updates to friends and whatnot.
-// cant you just use xmpp nintendo...
-
+use super::wire::{self, Action, PresenceUpdate};
 use crate::console::*;
 use std::collections::{HashMap, VecDeque};
+use tokio::sync::mpsc;
 
-use super::wire;
-
+pub(super) struct Outbound {
+    frame: Vec<u8>,
+    receipt: Option<Action>,
+}
+impl From<Vec<u8>> for Outbound {
+    fn from(frame: Vec<u8>) -> Self {
+        Self {
+            frame,
+            receipt: None,
+        }
+    }
+}
 struct FroSession {
-    payload: web::Payload,
-    buffer: Vec<u8>,
-    outgoing: VecDeque<Vec<u8>>,
     db: PgPool,
     console: web::Data<ConsoleState>,
-    user_id: String,
     penne_id: String,
     device_subject: String,
-    active_users: HashMap<String, String>,
     session_id: Uuid,
-    events: tokio::sync::broadcast::Receiver<PresenceEvent>,
-    heartbeat: tokio::time::Interval,
-    received_frames: u64,
-    sent_frames: u64,
+    ticket_hash: Vec<u8>,
+    active_users: HashMap<String, String>,
+    last_presence: HashMap<String, PresenceUpdate>,
+    asleep: bool,
+    outgoing: mpsc::Sender<Outbound>,
+    pending: VecDeque<Delivery>,
 }
 
-impl Drop for FroSession {
-    fn drop(&mut self) {
-        eprintln!(
-            "penne-fro session={} user={} stream dropped received_frames={} sent_frames={} buffered_bytes={} queued_frames={}",
-            self.session_id,
-            self.user_id,
-            self.received_frames,
-            self.sent_frames,
-            self.buffer.len(),
-            self.outgoing.len()
-        );
-    }
+#[derive(sqlx::FromRow)]
+struct Delivery {
+    recipient_pid: i64,
+    account_id: String,
+    id: String,
+    kind: String,
+    payload: Value,
+    created: i64,
+    source: Option<String>,
 }
 
 impl FroSession {
-    async fn receive_frame(&mut self, frame: &[u8]) {
-        self.received_frames += 1;
-        let Some(message) = wire::Message::parse(frame) else {
-            eprintln!(
-                "penne-fro session={} user={} incoming malformed frame_bytes={}",
-                self.session_id,
-                self.user_id,
-                frame.len()
-            );
-            return;
-        };
-        let now = Utc::now().timestamp() as u64;
-        eprintln!(
-            "penne-fro session={} user={} incoming kind={:?} frame_bytes={}",
-            self.session_id,
-            self.user_id,
-            message.kind(),
-            frame.len()
-        );
-        match message.kind() {
-            Some(6) => {
-                self.outgoing.push_back(wire::channel_ready(now));
-                eprintln!(
-                    "penne-fro session={} user={} channel ready queued",
-                    self.session_id, self.user_id
-                );
-            }
-            Some(4) => {
-                self.outgoing.push_back(wire::subscribed(now));
-                eprintln!(
-                    "penne-fro session={} user={} subscription acknowledged queued",
-                    self.session_id, self.user_id
-                );
-            }
-            Some(27) => {
-                let Some(update) = message.presence() else {
-                    eprintln!(
-                        "penne-fro session={} user={} rejected malformed presence frame_bytes={}",
-                        self.session_id,
-                        self.user_id,
-                        frame.len()
-                    );
-                    return;
-                };
-                let linked: sqlx::Result<bool> = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM penne_links WHERE baas_user_id = $1 AND device_subject = $2 AND penne_id = $3)",
-                )
-                .bind(&update.user_id)
-                .bind(&self.device_subject)
-                .bind(&self.penne_id)
-                .fetch_one(&self.db)
-                .await;
-                if !matches!(linked, Ok(true)) {
-                    eprintln!(
-                        "penne-fro session={} rejected presence ticket_user={} claimed_user={} device_account={} linked={:?}",
-                        self.session_id,
-                        self.user_id,
-                        update.user_id,
-                        update.device_account_id,
-                        linked
-                    );
-                    return;
-                }
-                let canonical_user: sqlx::Result<Option<String>> = sqlx::query_scalar(
-                    "SELECT p.baas_user_id FROM console_devices d JOIN console_profiles p ON p.pid = d.pid WHERE d.id = $1",
-                )
-                .bind(&update.device_account_id)
-                .fetch_optional(&self.db)
-                .await;
-                let canonical_user = match canonical_user {
-                    Ok(Some(user_id)) => user_id,
-                    Ok(None)
-                        if baas_device_matches(
-                            &self.db,
-                            &update.user_id,
-                            &update.device_account_id,
-                        )
-                        .await =>
-                    {
-                        update.user_id.clone()
-                    }
-                    Ok(None) | Err(_) => {
-                        eprintln!(
-                            "penne-fro session={} rejected presence claimed_user={} device_account={} reason=device_not_linked",
-                            self.session_id, update.user_id, update.device_account_id
-                        );
-                        return;
-                    }
-                };
-                if canonical_user != update.user_id {
-                    eprintln!(
-                        "penne-fro session={} presence mapped claimed_user={} canonical_user={} device_account={}",
-                        self.session_id, update.user_id, canonical_user, update.device_account_id
-                    );
-                }
-                let friend_fields = update.extras.get("friends");
-                eprintln!(
-                    "penne-fro session={} user={} presence decoded state={} device_account={} app_id={} group_id={} app_field_bytes={} extras_keys={:?}",
-                    self.session_id,
-                    self.user_id,
-                    update.state,
-                    update.device_account_id,
-                    friend_fields
-                        .and_then(|value| value.get("appInfo:appId"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    friend_fields
-                        .and_then(|value| value.get("appInfo:presenceGroupId"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    friend_fields
-                        .and_then(|value| value.get("appField"))
-                        .and_then(Value::as_str)
-                        .map(str::len)
-                        .unwrap_or(0),
-                    update
-                        .extras
-                        .as_object()
-                        .map(|value| value.keys().collect::<Vec<_>>())
-                        .unwrap_or_default()
-                );
-                let row: sqlx::Result<(DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
-                    "INSERT INTO console_presence (baas_user_id, session_id, state, extras, updated_at, expires_at) VALUES ($1, $2, $3, $4, now(), now() + interval '90 seconds') ON CONFLICT (baas_user_id) DO UPDATE SET session_id = EXCLUDED.session_id, state = EXCLUDED.state, extras = EXCLUDED.extras, updated_at = now(), expires_at = EXCLUDED.expires_at RETURNING updated_at, logout_at",
-                )
-                .bind(&canonical_user)
-                .bind(self.session_id)
-                .bind(&update.state)
-                .bind(&update.extras)
-                .fetch_one(&self.db)
-                .await;
-                match row {
-                    Ok((updated_at, logout_at)) => {
-                        eprintln!(
-                            "penne-fro session={} user={} presence stored state={} updated_at={} expires_in_seconds=90",
-                            self.session_id,
-                            canonical_user,
-                            update.state,
-                            updated_at.timestamp()
-                        );
-                        let presence = json!({
-                            "userId":canonical_user,"state":update.state,"extras":update.extras,
-                            "pf":1,"updatedAt":updated_at.timestamp(),
-                            "logoutAt":logout_at.map(|value| value.timestamp()).unwrap_or(0)
-                        });
-                        let first_presence = self
-                            .active_users
-                            .insert(update.user_id.clone(), canonical_user.clone())
-                            .is_none();
-                        match self.console.publish_presence(&self.db, canonical_user.clone(), presence).await {
-                            Ok(receivers) => eprintln!(
-                                "penne-fro session={} user={} presence broadcast local_receivers={}",
-                                self.session_id, canonical_user, receivers
-                            ),
-                            Err(err) => eprintln!(
-                                "penne-fro session={} user={} presence notification failed: {err}",
-                                self.session_id, canonical_user
-                            ),
-                        }
-                        self.outgoing.push_back(wire::acknowledged(
-                            now,
-                            &update.user_id,
-                            &update.device_account_id,
-                        ));
-                        eprintln!(
-                            "penne-fro session={} user={} presence ack queued device_account={}",
-                            self.session_id, update.user_id, update.device_account_id
-                        );
-                        if first_presence {
-                            self.send_presence_snapshot(&update.user_id, &canonical_user)
-                                .await;
-                        }
-                    }
-                    Err(err) => eprintln!(
-                        "penne-fro session={} user={} presence storage failed: {err}",
-                        self.session_id, self.user_id
-                    ),
-                }
-            }
-            Some(17 | 9 | 8 | 13 | 33) => {
-                eprintln!(
-                    "penne-fro session={} user={} incoming control kind={:?}",
-                    self.session_id,
-                    self.user_id,
-                    message.kind()
-                );
-            }
-            Some(kind) => eprintln!(
-                "penne-fro session={} user={} unhandled message kind={kind}",
-                self.session_id, self.user_id
-            ),
-            None => eprintln!(
-                "penne-fro session={} user={} missing message kind",
-                self.session_id, self.user_id
-            ),
+    async fn publish(&mut self, update: PresenceUpdate) -> sqlx::Result<()> {
+        let linked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM penne_links l
+               LEFT JOIN console_profiles p ON p.baas_user_id=l.baas_user_id
+               WHERE l.baas_user_id=$1 AND l.device_subject=$2 AND l.penne_id=$3
+               AND NOT EXISTS(SELECT FROM account_bans WHERE pid=p.pid)
+               AND NOT EXISTS(SELECT FROM accounts WHERE pid=p.pid AND disabled))",
+        )
+        .bind(&update.user_id)
+        .bind(&self.device_subject)
+        .bind(&self.penne_id)
+        .fetch_one(&self.db)
+        .await?;
+        if !linked {
+            return Ok(());
         }
-    }
-
-    async fn receive_event(&mut self, event: PresenceEvent) {
-        eprintln!(
-            "penne-fro session={} user={} presence event received source={} state={}",
-            self.session_id,
-            self.user_id,
-            event.user_id,
-            event
-                .presence
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-        );
-        let recipients: Vec<(String, String)> = self
+        if !baas_device_matches(&self.db, &update.user_id, &update.device_account_id).await {
+            return Ok(());
+        }
+        let canonical = update.user_id.clone();
+        let offline = update.state == "OFFLINE";
+        if offline {
+            self.last_presence.remove(&update.user_id);
+        } else {
+            self.last_presence
+                .insert(update.user_id.clone(), update.clone());
+            if self.asleep {
+                return Ok(());
+            }
+        }
+        let (updated,logout):(DateTime<Utc>,Option<DateTime<Utc>>)=sqlx::query_as(
+        "INSERT INTO console_presence(baas_user_id,session_id,state,extras,updated_at,logout_at,expires_at)
+        VALUES($1,$2,$3,$4,now(),CASE WHEN $3='OFFLINE' THEN now() END,now()+interval '90 seconds')
+        ON CONFLICT(baas_user_id) DO UPDATE SET session_id=excluded.session_id,state=excluded.state,
+        extras=excluded.extras,updated_at=now(),logout_at=COALESCE(excluded.logout_at,console_presence.logout_at),
+        expires_at=excluded.expires_at RETURNING updated_at,logout_at")
+        .bind(&canonical).bind(self.session_id).bind(&update.state).bind(&update.extras).fetch_one(&self.db).await?;
+        let first = self
             .active_users
-            .iter()
-            .map(|(recipient_id, canonical_user)| (recipient_id.clone(), canonical_user.clone()))
-            .collect();
-        for (recipient_id, canonical_user) in recipients {
-            if canonical_user == event.user_id {
-                continue;
-            }
-            self.send_presence_to_recipient(&recipient_id, &canonical_user, &event)
+            .insert(update.user_id.clone(), canonical.clone())
+            .is_none();
+        let event = json!({"userId":canonical,"state":update.state,"extras":update.extras,"pf":1,
+            "updatedAt":updated.timestamp(),"logoutAt":logout.map(|v|v.timestamp()).unwrap_or_default()});
+        self.console
+            .publish_presence(&self.db, canonical.clone(), event)
+            .await?;
+        if offline {
+            self.active_users.remove(&update.user_id);
+        } else if first {
+            self.send_presence_snapshot(&update.user_id, &canonical)
                 .await;
         }
+        Ok(())
     }
 
-    async fn send_presence_to_recipient(
-        &mut self,
-        recipient_id: &str,
-        canonical_user: &str,
-        event: &PresenceEvent,
-    ) {
-        let friendship: sqlx::Result<Option<(String, String)>> = sqlx::query_as(
-                "SELECT link.account_id, link.penne_id FROM penne_links link JOIN console_profiles recipient ON recipient.baas_user_id = $4 JOIN console_profiles source ON source.baas_user_id = $2 JOIN friendships f ON f.pid_low = LEAST(source.pid, recipient.pid) AND f.pid_high = GREATEST(source.pid, recipient.pid) WHERE link.baas_user_id = $1 AND link.device_subject = $3 AND link.penne_id = $5 LIMIT 1",
-            )
-            .bind(recipient_id)
-            .bind(&event.user_id)
-            .bind(&self.device_subject)
-            .bind(canonical_user)
-            .bind(&self.penne_id)
-            .fetch_optional(&self.db)
-            .await;
-        match friendship {
-            Ok(Some((account_id, penne_id))) => {
-                let now = Utc::now().timestamp() as u64;
-                let notification = json!({
-                    "value":event.presence,"createdAt":now,"type":"presence_updated"
-                });
-                self.outgoing.push_back(wire::notification(
-                    now,
-                    &random_token(20),
-                    &notification,
-                    &penne_id,
-                    &account_id,
-                    recipient_id,
-                ));
-                eprintln!(
-                    "penne-fro session={} recipient={} presence notification queued source={} queue_depth={}",
-                    self.session_id,
-                    recipient_id,
-                    event.user_id,
-                    self.outgoing.len()
-                );
+    async fn receive_event(&self, event: PresenceEvent) {
+        if self.asleep {
+            return;
+        }
+        for (recipient, uid) in &self.active_users {
+            if uid != &event.user_id {
+                self.send_presence_to_recipient(recipient, uid, &event)
+                    .await;
             }
-            Ok(None) => eprintln!(
-                "penne-fro session={} recipient={} presence event skipped source={} reason=not_friends",
-                self.session_id, recipient_id, event.user_id
-            ),
-            Err(err) => eprintln!(
-                "penne-fro session={} recipient={} friendship lookup failed source={}: {err}",
-                self.session_id, recipient_id, event.user_id
-            ),
         }
     }
 
-    async fn send_presence_snapshot(&mut self, recipient_id: &str, canonical_user: &str) {
+    async fn send_presence_to_recipient(&self, recipient: &str, uid: &str, event: &PresenceEvent) {
+        let account=sqlx::query_scalar::<_,String>(
+        "SELECT l.account_id FROM penne_links l
+         JOIN console_profiles r ON r.baas_user_id=$4 JOIN console_profiles s ON s.baas_user_id=$2
+         JOIN friendships f ON f.pid_low=least(s.pid,r.pid) AND f.pid_high=greatest(s.pid,r.pid)
+         WHERE l.baas_user_id=$1 AND l.device_subject=$3 AND l.penne_id=$5
+         AND NOT EXISTS(SELECT FROM accounts WHERE pid IN(r.pid,s.pid) AND disabled)
+         AND NOT EXISTS(SELECT FROM account_bans WHERE pid IN(r.pid,s.pid))
+         AND NOT EXISTS(SELECT FROM penne_muted_presence WHERE recipient_pid=r.pid AND source_pid=s.pid)
+         LIMIT 1").bind(recipient).bind(&event.user_id).bind(&self.device_subject).bind(uid).bind(&self.penne_id)
+         .fetch_optional(&self.db).await;
+        if let Ok(Some(account)) = account {
+            let now = Utc::now().timestamp() as u64;
+            let body = json!({"value":event.presence,"friendId":event.user_id,"id":Uuid::new_v4().to_string(),"createdAt":now,"type":"presence_updated"});
+            if let Some(frame) = wire::notification(now, "presence_updated", &body, &account) {
+                let _ = self.outgoing.send(frame.into()).await;
+            }
+        }
+    }
+    async fn send_presence_snapshot(&self, recipient_id: &str, canonical_user: &str) {
         let friend_pids: sqlx::Result<Vec<i64>> = sqlx::query_scalar(
             "SELECT CASE WHEN f.pid_low = recipient.pid THEN f.pid_high ELSE f.pid_low END FROM friendships f JOIN console_profiles recipient ON recipient.baas_user_id = $1 WHERE f.pid_low = recipient.pid OR f.pid_high = recipient.pid LIMIT 300",
         )
@@ -362,7 +179,7 @@ impl FroSession {
     async fn close_presence(&self) {
         for user_id in self.active_users.values() {
             let row: sqlx::Result<Option<(Value, DateTime<Utc>)>> = sqlx::query_as(
-            "UPDATE console_presence SET state = 'OFFLINE', logout_at = now(), updated_at = now(), expires_at = now() WHERE baas_user_id = $1 AND session_id = $2 RETURNING extras, logout_at",
+            "UPDATE console_presence SET state = 'OFFLINE', logout_at = now(), updated_at = now(), expires_at = now() + interval '90 seconds' WHERE state <> 'OFFLINE' AND baas_user_id = $1 AND session_id = $2 RETURNING extras, logout_at",
         )
         .bind(user_id)
         .bind(self.session_id)
@@ -380,7 +197,11 @@ impl FroSession {
                         "userId":user_id,"state":"OFFLINE","extras":extras,
                         "pf":1,"updatedAt":logout_at.timestamp(),"logoutAt":logout_at.timestamp()
                     });
-                    match self.console.publish_presence(&self.db, user_id.clone(), presence).await {
+                    match self
+                        .console
+                        .publish_presence(&self.db, user_id.clone(), presence)
+                        .await
+                    {
                         Ok(receivers) => eprintln!(
                             "penne-fro session={} user={} offline presence broadcast local_receivers={}",
                             self.session_id, user_id, receivers
@@ -429,6 +250,222 @@ impl FroSession {
     }
 }
 
+impl FroSession {
+    async fn dispatch_due(&mut self) -> sqlx::Result<()> {
+        if self.asleep {
+            return Ok(());
+        }
+        let due=sqlx::query_as::<_,Delivery>(
+        "SELECT o.recipient_pid,l.account_id,o.id,o.kind,o.payload,extract(epoch FROM o.created_at)::bigint AS created,
+            COALESCE(s.baas_user_id,lpad(to_hex(o.source_pid+1152921504606846976),16,'0')) AS source
+         FROM penne_links l JOIN console_profiles p ON p.baas_user_id=l.baas_user_id
+         JOIN penne_outbox o ON o.recipient_pid=p.pid
+         LEFT JOIN console_profiles s ON s.pid=o.source_pid
+         WHERE l.penne_id=$1 AND l.device_subject=$2 AND o.expires_at>now()
+           AND NOT EXISTS(SELECT FROM account_bans WHERE pid IN(p.pid,o.source_pid))
+           AND NOT EXISTS(SELECT FROM accounts WHERE pid IN(p.pid,o.source_pid) AND disabled)
+           AND NOT EXISTS(SELECT FROM penne_receipts r WHERE r.recipient_pid=p.pid AND r.id=o.id AND r.account_id=l.account_id)
+           AND (o.kind NOT IN ('friend_invitation_received','friend_request_authorized','presence_updated')
+             OR EXISTS(SELECT FROM friendships WHERE pid_low=least(p.pid,o.source_pid) AND pid_high=greatest(p.pid,o.source_pid)))
+           AND (o.kind<>'presence_updated' OR NOT EXISTS(SELECT FROM penne_muted_presence WHERE recipient_pid=p.pid AND source_pid=o.source_pid))
+         ORDER BY o.created_at,o.id LIMIT 64")
+            .bind(&self.penne_id).bind(&self.device_subject).fetch_all(&self.db).await?;
+        self.pending.retain(|d| {
+            due.iter()
+                .any(|e| e.id == d.id && e.account_id == d.account_id)
+        });
+        for d in due {
+            if self
+                .pending
+                .iter()
+                .any(|e| e.id == d.id && e.account_id == d.account_id)
+            {
+                continue;
+            }
+            let mut payload = d.payload.clone();
+            payload["type"] = json!(d.kind);
+            payload["id"] = json!(d.id);
+            payload["createdAt"] = json!(d.created);
+            if let Some(uid) = &d.source {
+                payload["friendId"] = json!(uid);
+            }
+            if let Some(frame) = wire::notification(
+                Utc::now().timestamp() as u64,
+                &d.kind,
+                &payload,
+                &d.account_id,
+            ) {
+                let receipt = Some(Action::Written(
+                    d.recipient_pid,
+                    d.id.clone(),
+                    d.account_id.clone(),
+                ));
+                if self.outgoing.try_send(Outbound { frame, receipt }).is_err() {
+                    break;
+                }
+                self.pending.push_back(d);
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply(&mut self, action: Action) -> sqlx::Result<()> {
+        match action {
+            Action::Presence(p) => {
+                self.publish(p).await?;
+            }
+            Action::Synced => {
+                self.dispatch_due().await?;
+            }
+            Action::Subscribe(topic) => {
+                if topic.len() <= 256 && !topic.contains('\0') {
+                    sqlx::query("INSERT INTO penne_subscriptions(penne_id,topic) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(&self.penne_id).bind(topic).execute(&self.db).await?;
+                }
+            }
+            Action::Ack(_) | Action::Written(..) => {
+                if let Some(i) = self.pending.iter().position(|d| match &action {
+                    Action::Written(pid, id, account) => {
+                        d.recipient_pid == *pid && d.id == *id && d.account_id == *account
+                    }
+                    Action::Ack(id) => d.id == *id,
+                    _ => false,
+                }) {
+                    let d = &self.pending[i];
+                    sqlx::query("INSERT INTO penne_receipts(recipient_pid,id,account_id)
+                    SELECT recipient_pid,id,$3 FROM penne_outbox WHERE recipient_pid=$1 AND id=$2 ON CONFLICT DO NOTHING")
+                    .bind(d.recipient_pid).bind(&d.id).bind(&d.account_id).execute(&self.db).await?;
+                    self.pending.remove(i);
+                }
+            }
+            Action::Resend(id) => {
+                self.pending.retain(|d| d.id != id && d.kind != id);
+                self.dispatch_due().await?;
+            }
+            Action::Power(sleep) if self.asleep != sleep => {
+                self.asleep = sleep;
+                if sleep {
+                    self.close_presence().await;
+                    self.active_users.clear();
+                } else {
+                    for update in self.last_presence.clone().into_values() {
+                        self.publish(update).await?;
+                    }
+                    self.dispatch_due().await?;
+                }
+            }
+            Action::Power(_) => {}
+        }
+        Ok(())
+    }
+
+    async fn run(mut self, mut input: mpsc::Receiver<Action>) {
+        self.console
+            .penne_hub
+            .attach(self.session_id, self.penne_id.clone(), &self.outgoing);
+        let mut events = self.console.presence_events.subscribe();
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
+        let mut poll = tokio::time::interval(std::time::Duration::from_secs(3));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_retry = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                _=self.outgoing.closed()=>break,
+                next=input.recv()=>{
+                    let Some(action)=next else{break};
+                    if let Err(e)=self.apply(action).await{eprintln!("Penne action failed: {e}");}
+                }
+                event=events.recv()=>match event{
+                    Ok(event)=>self.receive_event(event).await,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{
+                        for (recipient,user) in &self.active_users{self.send_presence_snapshot(recipient,user).await;}
+                    }
+                    Err(_)=>break,
+                },
+                _=poll.tick()=>{
+                    if last_retry.elapsed().as_secs()>=30{self.pending.clear();last_retry=tokio::time::Instant::now();}
+                    if let Err(e)=self.dispatch_due().await{eprintln!("Penne delivery failed: {e}");}
+                }
+                _=heartbeat.tick()=>{
+                    if ticket(&self.db,&self.ticket_hash).await.ok().flatten().is_none(){break}
+                    if !self.asleep{self.refresh_presence().await;}
+                }
+            }
+        }
+        self.console.penne_hub.detach(self.session_id);
+        self.close_presence().await;
+    }
+}
+
+async fn ticket(db: &PgPool, hash: &[u8]) -> sqlx::Result<Option<(String, String)>> {
+    sqlx::query_as(
+        "SELECT t.penne_id,t.device_subject FROM penne_tickets t
+        JOIN penne_registrations r USING(penne_id,device_subject)
+        LEFT JOIN console_profiles p ON p.baas_user_id=t.baas_user_id
+        WHERE t.ticket_hash=$1 AND t.expires_at>now() AND r.revoked_at IS NULL
+        AND NOT EXISTS(SELECT FROM account_bans WHERE pid=p.pid)
+        AND NOT EXISTS(SELECT FROM accounts WHERE pid=p.pid AND disabled) LIMIT 1",
+    )
+    .bind(hash)
+    .fetch_optional(db)
+    .await
+}
+
+struct Frontline {
+    payload: web::Payload,
+    buffer: web::BytesMut,
+    controls: mpsc::Sender<Action>,
+    deliveries: mpsc::Receiver<Outbound>,
+    duplex: bool,
+    eof: bool,
+    opened: bool,
+}
+
+impl Frontline {
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        if !self.opened {
+            self.opened = true;
+            return Some(wire::hello());
+        }
+        loop {
+            if self.buffer.len() >= 4 {
+                let size = u32::from_le_bytes(self.buffer[..4].try_into().ok()?) as usize;
+                if size > wire::MAX_FRAME {
+                    return None;
+                }
+                if self.buffer.len() >= size + 4 {
+                    let bytes = self.buffer.split_to(size + 4);
+                    let Some(reply) = wire::Message::parse(&bytes[4..])
+                        .and_then(|m| m.dispatch(Utc::now().timestamp() as u64))
+                    else {
+                        continue;
+                    };
+                    if let Some(action) = reply.action {
+                        self.controls.try_send(action).ok()?;
+                    }
+                    if reply.frame.is_some() {
+                        return reply.frame;
+                    }
+                    continue;
+                }
+            }
+            tokio::select! {
+                biased;
+                chunk=self.payload.next(),if !self.eof=>match chunk{
+                    Some(Ok(bytes))=>self.buffer.extend_from_slice(&bytes),
+                    Some(Err(_))=>return None,
+                    None if self.duplex || !self.buffer.is_empty()=>return None,
+                    None=>{self.eof=true;self.controls.try_send(Action::Synced).ok()?;}
+                },
+                next=self.deliveries.recv()=>{
+                    let outgoing=next?;
+                    if let Some(receipt)=outgoing.receipt{self.controls.try_send(receipt).ok()?;}
+                    return Some(outgoing.frame)
+                },
+            }
+        }
+    }
+}
+
 pub(crate) async fn fro_stream(
     request: HttpRequest,
     payload: web::Payload,
@@ -436,168 +473,69 @@ pub(crate) async fn fro_stream(
     console: web::Data<ConsoleState>,
 ) -> HttpResponse {
     let hostname = host(&request);
-    eprintln!(
-        "penne-fro request host={} method={} version={:?} content_type={} content_length={:?} transfer_encoding={} authorization_present={}",
-        hostname,
-        request.method(),
-        request.version(),
-        request
-            .headers()
-            .get("Content-Type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or(""),
-        request
-            .headers()
-            .get("Content-Length")
-            .and_then(|value| value.to_str().ok()),
-        request.headers().get("Transfer-Encoding").is_some(),
-        request.headers().contains_key("Authorization")
-    );
     if request.method() != Method::POST
-        || !hostname.starts_with("fro-")
-        || !(hostname.ends_with(".hac.lp1.penne.srv.nintendo.net")
-            || hostname.ends_with(".hac.lp1.penne.srv.mystiko.ink"))
+        || !(hostname == super::frontline()
+            || (hostname.starts_with("fro-")
+                && (hostname.ends_with(".hac.lp1.penne.srv.nintendo.net")
+                    || hostname.ends_with(".hac.lp1.penne.srv.mystiko.ink"))))
     {
-        eprintln!(
-            "penne-fro rejected route host={} method={}",
-            hostname,
-            request.method()
-        );
-        return json_error(actix_web::http::StatusCode::NOT_FOUND, "route not found");
+        return HttpResponse::NotFound().finish();
     }
-    let Some(ticket) = bearer(&request) else {
-        eprintln!("penne-fro rejected ticket reason=missing_bearer host={hostname}");
-        return json_error(actix_web::http::StatusCode::UNAUTHORIZED, "ticket required");
+    let Some(token) = request
+        .headers()
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.strip_prefix("Bearer ").unwrap_or(v).trim())
+        .filter(|v| !v.is_empty())
+    else {
+        return HttpResponse::Unauthorized().json(json!({"status":401,"errorCode":"credentials_required","title":"Credentials required","detail":"The frontline connection requires a login ticket","type":"https://penne.nintendo.net/errors/1.0.0/401/credentials_required"}));
     };
-    let linked: sqlx::Result<Option<(String, String, String, String)>> = sqlx::query_as(
-        "SELECT l.baas_user_id, t.penne_id, l.account_id, t.device_subject FROM penne_tickets t JOIN penne_links l ON l.penne_id = t.penne_id AND l.device_subject = t.device_subject WHERE t.ticket_hash = $1 AND t.expires_at > now() LIMIT 1",
-    )
-    .bind(token_hash(ticket))
-    .fetch_optional(&state.db)
-    .await;
-    let (user_id, penne_id, account_id, device_subject) = match linked {
-        Ok(Some(value)) => value,
-        Ok(None) => {
-            eprintln!(
-                "penne-fro rejected ticket reason=not_found_expired_or_unlinked host={hostname}"
-            );
-            return json_error(actix_web::http::StatusCode::UNAUTHORIZED, "invalid ticket");
-        }
-        Err(err) => {
-            eprintln!("penne-fro ticket lookup failed: {err}");
-            return json_error(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "penne unavailable",
-            );
-        }
+    let ticket_hash = token_hash(token);
+    let (penne_id,device_subject)=match ticket(&state.db,&ticket_hash).await{
+        Ok(Some(pair))=>pair,
+        Ok(None)=>return HttpResponse::Unauthorized().json(json!({"status":401,"errorCode":"invalid_credentials","title":"Invalid credentials","detail":"The login ticket is not usable","type":"https://penne.nintendo.net/errors/1.0.0/401/invalid_credentials"})),
+        Err(e)=>{eprintln!("Penne ticket lookup failed: {e}");return HttpResponse::ServiceUnavailable().finish()}
     };
-    let session_id = Uuid::new_v4();
-    eprintln!(
-        "penne-fro session={} connected user={} host={} penne_id={} account_id={}",
-        session_id, user_id, hostname, penne_id, account_id
-    );
-    let mut outgoing = VecDeque::new();
-    outgoing.push_back(wire::hello(Utc::now().timestamp() as u64));
-    eprintln!(
-        "penne-fro session={} user={} hello queued",
-        session_id, user_id
-    );
-    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    heartbeat.tick().await;
+    let asleep = request
+        .headers()
+        .get("X-Power-State")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "sleep" | "asleep"));
+    let duplex = request
+        .headers()
+        .get("transfer-encoding")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.eq_ignore_ascii_case("chunked"));
+    let (controls, input) = mpsc::channel(256);
+    let (outgoing, deliveries) = mpsc::channel(64);
     let session = FroSession {
-        payload,
-        buffer: Vec::new(),
-        outgoing,
         db: state.db.clone(),
-        events: console.presence_events.subscribe(),
         console,
-        user_id,
         penne_id,
         device_subject,
+        ticket_hash,
+        session_id: Uuid::new_v4(),
         active_users: HashMap::new(),
-        session_id,
-        heartbeat,
-        received_frames: 0,
-        sent_frames: 0,
+        last_presence: HashMap::new(),
+        asleep,
+        outgoing,
+        pending: VecDeque::new(),
     };
-    let stream = futures_util::stream::unfold(session, |mut session| async move {
-        loop {
-            if let Some(frame) = session.outgoing.pop_front() {
-                let kind = frame
-                    .get(4..)
-                    .and_then(wire::Message::parse)
-                    .and_then(|message| message.kind());
-                session.sent_frames += 1;
-                eprintln!(
-                    "penne-fro session={} user={} outgoing kind={:?} frame_bytes={} queue_depth={}",
-                    session.session_id,
-                    session.user_id,
-                    kind,
-                    frame.len(),
-                    session.outgoing.len()
-                );
-                return Some((Ok::<_, std::io::Error>(web::Bytes::from(frame)), session));
-            }
-            tokio::select! {
-                chunk = session.payload.next() => {
-                    match chunk {
-                        Some(Ok(bytes)) => {
-                            eprintln!("penne-fro session={} user={} incoming chunk_bytes={} buffered_before={}", session.session_id, session.user_id, bytes.len(), session.buffer.len());
-                            session.buffer.extend_from_slice(&bytes);
-                            loop {
-                                if session.buffer.len() < 4 { break; }
-                                let size = u32::from_le_bytes(session.buffer[..4].try_into().unwrap()) as usize;
-                                if size > 65_536 {
-                                    eprintln!("penne-fro session={} user={} oversized frame announced_bytes={}", session.session_id, session.user_id, size);
-                                    session.close_presence().await;
-                                    return None;
-                                }
-                                if session.buffer.len() < size + 4 { break; }
-                                let frame = session.buffer[4..size + 4].to_vec();
-                                session.buffer.drain(..size + 4);
-                                eprintln!("penne-fro session={} user={} complete frame_bytes={} buffered_remaining={}", session.session_id, session.user_id, size, session.buffer.len());
-                                session.receive_frame(&frame).await;
-                            }
-                        }
-                        Some(Err(err)) => {
-                            eprintln!("penne-fro session={} user={} request stream failed: {err}", session.session_id, session.user_id);
-                            session.close_presence().await;
-                            return None;
-                        }
-                        None => {
-                            eprintln!("penne-fro session={} user={} request stream ended buffered_bytes={}", session.session_id, session.user_id, session.buffer.len());
-                            session.close_presence().await;
-                            return None;
-                        }
-                    }
-                }
-                event = session.events.recv() => {
-                    match event {
-                        Ok(event) => session.receive_event(event).await,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                            eprintln!("penne-fro session={} user={} notification backlog skipped={count}", session.session_id, session.user_id);
-                            let recipients: Vec<(String, String)> = session.active_users.iter().map(|(recipient, user)| (recipient.clone(), user.clone())).collect();
-                            for (recipient, user) in recipients {
-                                session.send_presence_snapshot(&recipient, &user).await;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            eprintln!("penne-fro session={} user={} notification bus closed", session.session_id, session.user_id);
-                            return None;
-                        }
-                    }
-                }
-                _ = session.heartbeat.tick() => {
-                    session.refresh_presence().await;
-                    eprintln!("penne-fro session={} user={} heartbeat queued", session.session_id, session.user_id);
-                    session.outgoing.push_back(wire::heartbeat(Utc::now().timestamp() as u64));
-                }
-            }
-        }
-    });
+    actix_web::rt::spawn(session.run(input));
+    let stream = Frontline {
+        payload,
+        buffer: web::BytesMut::new(),
+        controls,
+        deliveries,
+        duplex,
+        eof: false,
+        opened: false,
+    };
     HttpResponse::Ok()
         .insert_header(("X-Accel-Buffering", "no"))
         .content_type("application/octet-stream")
-        .streaming(stream)
+        .streaming(futures_util::stream::unfold(stream, |mut s| async move {
+            let frame = s.next().await?;
+            Some((Ok::<_, std::io::Error>(web::Bytes::from(frame)), s))
+        }))
 }

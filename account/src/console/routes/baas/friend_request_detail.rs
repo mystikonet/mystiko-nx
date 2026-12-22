@@ -74,7 +74,8 @@ pub(crate) async fn friend_request_detail(
                 "friend request update failed",
             );
         }
-        if state == "AUTHORIZED" && sqlx::query("INSERT INTO friendships (pid_low,pid_high) VALUES (LEAST($1,$2),GREATEST($1,$2)) ON CONFLICT DO NOTHING")
+        if state == "AUTHORIZED" && sqlx::query("WITH added AS (INSERT INTO friendships(pid_low,pid_high) VALUES(LEAST($1,$2),GREATEST($1,$2)) ON CONFLICT DO NOTHING RETURNING 1)
+        INSERT INTO penne_outbox(recipient_pid,source_pid,kind) SELECT $1,$2,'friend_request_authorized' FROM added")
             .bind(sender.pid).bind(caller.pid).execute(&mut *tx).await.is_err() {
             return json_error(actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,"friend request update failed");
         }

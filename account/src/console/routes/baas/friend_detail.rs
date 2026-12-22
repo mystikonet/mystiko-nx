@@ -10,9 +10,9 @@ pub(crate) async fn friend_detail(
     let Some(other) = identity_by_baas(db, friend_id).await.ok().flatten() else {
         return json_error(actix_web::http::StatusCode::NOT_FOUND, "friend not found");
     };
-    let row: sqlx::Result<Option<(DateTime<Utc>, bool)>> = sqlx::query_as("SELECT f.created_at, EXISTS(SELECT 1 FROM console_friend_favorites v WHERE v.owner_pid = $1 AND v.friend_pid = $2) FROM friendships f WHERE f.pid_low = LEAST($1,$2) AND f.pid_high = GREATEST($1,$2)")
+    let row: sqlx::Result<Option<(DateTime<Utc>, bool, bool)>> = sqlx::query_as("SELECT f.created_at, EXISTS(SELECT 1 FROM console_friend_favorites v WHERE v.owner_pid = $1 AND v.friend_pid = $2), NOT EXISTS(SELECT FROM penne_muted_presence WHERE recipient_pid=$1 AND source_pid=$2) FROM friendships f WHERE f.pid_low = LEAST($1,$2) AND f.pid_high = GREATEST($1,$2)")
         .bind(caller.pid).bind(other.pid).fetch_optional(db).await;
-    let (created_at, mut favorite) = match row {
+    let (created_at, mut favorite, mut online_notification) = match row {
         Ok(Some(row)) => row,
         Ok(None) => return json_error(actix_web::http::StatusCode::NOT_FOUND, "friend not found"),
         Err(_) => {
@@ -51,7 +51,7 @@ pub(crate) async fn friend_detail(
                 .get("path")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if path != "/isFavorite" {
+            if !matches!(path, "/isFavorite" | "/onlineNotification") {
                 return json_error(
                     actix_web::http::StatusCode::BAD_REQUEST,
                     "unsupported friend field",
@@ -60,9 +60,27 @@ pub(crate) async fn friend_detail(
             let Some(next) = operation.get("value").and_then(Value::as_bool) else {
                 return json_error(
                     actix_web::http::StatusCode::BAD_REQUEST,
-                    "invalid favorite value",
+                    "invalid friend preference",
                 );
             };
+            if path == "/onlineNotification" {
+                let query = if next {
+                    "DELETE FROM penne_muted_presence WHERE recipient_pid=$1 AND source_pid=$2"
+                } else {
+                    "INSERT INTO penne_muted_presence(recipient_pid,source_pid) VALUES($1,$2) ON CONFLICT DO NOTHING"
+                };
+                if sqlx::query(query)
+                    .bind(caller.pid)
+                    .bind(other.pid)
+                    .execute(db)
+                    .await
+                    .is_err()
+                {
+                    return HttpResponse::ServiceUnavailable().finish();
+                }
+                online_notification = next;
+                continue;
+            }
             let result = if next {
                 sqlx::query("INSERT INTO console_friend_favorites (owner_pid, friend_pid) VALUES ($1,$2) ON CONFLICT DO NOTHING")
                     .bind(caller.pid).bind(other.pid).execute(db).await
@@ -98,6 +116,11 @@ pub(crate) async fn friend_detail(
         }
     };
     HttpResponse::Ok().json(friend_object(
-        caller, &other, created_at, favorite, presence,
+        caller,
+        &other,
+        created_at,
+        favorite,
+        online_notification,
+        presence,
     ))
 }

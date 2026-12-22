@@ -6,7 +6,7 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
     let method = ctx.method;
     let now = Utc::now().timestamp();
     // switch started crying with fro-3 for some reason
-    let frontline = "fro-4.hac.lp1.penne.srv.mystiko.ink";
+    let frontline = super::frontline();
     if method == Method::GET && path == "/v1/frontlines" {
         eprintln!(
             "penne-val frontlines returned frontline={} current_time={}",

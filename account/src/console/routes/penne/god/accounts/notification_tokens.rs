@@ -38,10 +38,10 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "dauth public key not configured",
             ));
         }
-        if device_bearer(&request)
+        let Some(subject) = device_bearer(request)
             .and_then(|token| console.verify_dauth_device(token))
-            .is_none()
-        {
+            .and_then(|c| c["sub"].as_str().map(str::to_owned))
+        else {
             eprintln!(
                 "penne-god notification_tokens rejected account_id={} reason=invalid_device_token",
                 account_id
@@ -50,7 +50,7 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 actix_web::http::StatusCode::UNAUTHORIZED,
                 "invalid device token",
             ));
-        }
+        };
         let Ok(fields) = serde_json::from_slice::<Value>(&body) else {
             eprintln!(
                 "penne-god notification_tokens rejected account_id={} reason=invalid_json",
@@ -61,39 +61,37 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "invalid JSON body",
             ));
         };
-        if fields
-            .get("id")
-            .or_else(|| fields.get("penne_id"))
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-            || fields
-                .get("application_id")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-        {
-            eprintln!(
-                "penne-god notification_tokens rejected account_id={} reason=missing_fields",
-                account_id
-            );
-            return Some(json_error(
-                actix_web::http::StatusCode::BAD_REQUEST,
-                "missing notification fields",
-            ));
+        let (mut tx, id) =
+            match super::super::super::associate(ctx.db, &fields, &subject, true).await {
+                Ok(pair) => pair,
+                Err(response) => return Some(response),
+            };
+        let app = fields["application_id"].as_str().unwrap_or_default();
+        let mut bytes = [0u8; 18];
+        if SysRng.try_fill_bytes(&mut bytes).is_err() {
+            return Some(HttpResponse::ServiceUnavailable().finish());
         }
-        eprintln!(
-            "penne-god notification_tokens issued account_id={} penne_id={} application_id={}",
-            account_id,
-            fields
-                .get("id")
-                .or_else(|| fields.get("penne_id"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            fields
-                .get("application_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        );
-        return Some(HttpResponse::Ok().json(json!({"notification_token":console.npns_token})));
+        let token = hex::encode(bytes);
+        let stored = sqlx::query(
+            "INSERT INTO penne_notification_tokens(token_hash,penne_id,account_id,application_id)
+        VALUES($1,$2,$3,$4)",
+        )
+        .bind(token_hash(&token))
+        .bind(id)
+        .bind(account_id)
+        .bind(app)
+        .execute(&mut *tx)
+        .await;
+        if stored.is_ok() && tx.commit().await.is_err() {
+            return Some(HttpResponse::ServiceUnavailable().finish());
+        }
+        return Some(match stored {
+            Ok(r) if r.rows_affected() == 1 => {
+                HttpResponse::Ok().json(json!({"notification_token":token}))
+            }
+            Ok(_) => HttpResponse::Unauthorized().finish(),
+            Err(_) => HttpResponse::ServiceUnavailable().finish(),
+        });
     }
     None
 }

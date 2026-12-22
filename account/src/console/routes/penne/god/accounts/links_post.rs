@@ -62,7 +62,11 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "invalid JSON body",
             ));
         };
-        let Some(penne_id) = fields.get("penne_id").and_then(Value::as_str) else {
+        let Some(penne_id) = fields["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| fields["penne_id"].as_str())
+        else {
             eprintln!(
                 "penne-god links post rejected account_id={} reason=missing_penne_id",
                 account_id
@@ -72,17 +76,7 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "penne_id required",
             ));
         };
-        let Some(password) = fields.get("password").and_then(Value::as_str) else {
-            eprintln!(
-                "penne-god links post rejected account_id={} penne_id={} reason=missing_password",
-                account_id, penne_id
-            );
-            return Some(json_error(
-                actix_web::http::StatusCode::BAD_REQUEST,
-                "password required",
-            ));
-        };
-        if penne_id.is_empty() || password.is_empty() {
+        if penne_id.is_empty() {
             eprintln!(
                 "penne-god links post rejected account_id={} penne_id={} reason=empty_fields",
                 account_id, penne_id
@@ -149,16 +143,28 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "invalid device token",
             ));
         };
-        let stored = sqlx::query("INSERT INTO penne_links (account_id, baas_user_id, device_subject, penne_id, password_hash) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (account_id) DO UPDATE SET baas_user_id = EXCLUDED.baas_user_id, penne_id = EXCLUDED.penne_id, password_hash = EXCLUDED.password_hash WHERE penne_links.device_subject = EXCLUDED.device_subject")
-            .bind(account_id).bind(user_id).bind(device_subject).bind(penne_id).bind(token_hash(password)).execute(db).await;
+        let (mut tx, penne_id) =
+            match super::super::super::associate(db, &fields, device_subject, true).await {
+                Ok(pair) => pair,
+                Err(response) => return Some(response),
+            };
+        let stored=sqlx::query("INSERT INTO penne_links(account_id,baas_user_id,device_subject,penne_id,password_hash)
+            SELECT $1,$2,device_subject,penne_id,password_hash FROM penne_registrations WHERE penne_id=$3
+            ON CONFLICT(account_id) DO UPDATE SET baas_user_id=excluded.baas_user_id,penne_id=excluded.penne_id,password_hash=excluded.password_hash
+            WHERE penne_links.device_subject=excluded.device_subject")
+            .bind(account_id).bind(user_id).bind(&penne_id).execute(&mut *tx).await;
         match stored {
             Ok(result) if result.rows_affected() > 0 => {
+                if tx.commit().await.is_err() {
+                    return Some(HttpResponse::ServiceUnavailable().finish());
+                }
                 eprintln!(
                     "penne-god links post stored account_id={} penne_id={} user={} device_subject={}",
                     account_id, penne_id, user_id, device_subject
                 );
             }
             Ok(_) => {
+                drop(tx);
                 let existing: sqlx::Result<Option<(String, String, Option<String>)>> = sqlx::query_as(
                     "SELECT baas_user_id, device_subject, penne_id FROM penne_links WHERE account_id = $1",
                 )
@@ -171,7 +177,7 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         account_id,
                         existing_user == user_id,
                         existing_device == device_subject,
-                        existing_penne.as_deref() == Some(penne_id)
+                        existing_penne.as_deref() == Some(penne_id.as_str())
                     ),
                     Ok(None) => eprintln!(
                         "penne-god links post conflict details account_id={} reason=existing_link_missing",

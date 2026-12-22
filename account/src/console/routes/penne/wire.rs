@@ -1,8 +1,6 @@
-use rand::{TryRng, rngs::SysRng};
 use serde_json::Value;
 
-// fuck you nintendo fuck you nintendo fuck you nintendo fuck you nintendo
-
+#[derive(Clone, Debug)]
 pub(crate) struct PresenceUpdate {
     pub(crate) device_account_id: String,
     pub(crate) user_id: String,
@@ -27,31 +25,6 @@ impl<'a> Message<'a> {
             .get(table_field(self.data, self.root, 0)?)
             .copied()
     }
-
-    pub(crate) fn presence(&self) -> Option<PresenceUpdate> {
-        if self.kind()? != 27 {
-            return None;
-        }
-        let body = follow(self.data, table_field(self.data, self.root, 1)?)?;
-        let device_account_id = read_string(self.data, table_field(self.data, body, 0)?)?;
-        let user_id = read_string(self.data, table_field(self.data, body, 1)?)?;
-        let detail = follow(self.data, table_field(self.data, body, 2)?)?;
-        let state = match read_u16(self.data, table_field(self.data, detail, 0)?)? {
-            3 => "PLAYING",
-            2 => "ONLINE",
-            1 => "INACTIVE",
-            _ => return None,
-        };
-        let extras: Value =
-            serde_json::from_str(&read_string(self.data, table_field(self.data, detail, 1)?)?)
-                .ok()?;
-        Some(PresenceUpdate {
-            device_account_id,
-            user_id,
-            state: state.to_owned(),
-            extras,
-        })
-    }
 }
 
 fn read_u16(data: &[u8], pos: usize) -> Option<u16> {
@@ -72,8 +45,8 @@ fn follow(data: &[u8], pos: usize) -> Option<usize> {
 }
 
 fn table_field(data: &[u8], table: usize, index: usize) -> Option<usize> {
-    let distance = read_u32(data, table)? as usize;
-    let vtable = table.checked_sub(distance)?;
+    let distance = read_u32(data, table)? as i32;
+    let vtable = table.checked_add_signed(-(distance as isize))?;
     let length = read_u16(data, vtable)? as usize;
     let entry = vtable.checked_add(4 + index.checked_mul(2)?)?;
     if entry.checked_add(2)? > vtable.checked_add(length)? {
@@ -167,110 +140,223 @@ impl Builder {
     }
 }
 
-fn server_message(kind: u8, object_size: u16, fields: &[u16], now: u64) -> (Builder, usize) {
-    let mut builder = Builder::new();
-    let root = builder.table(object_size, fields, true);
-    builder.data[root + fields[0] as usize] = kind;
-    builder.put_u64(root + fields[3] as usize, now);
-    let fro = builder.string("fro");
-    builder.point(root + fields[2] as usize, fro);
-    (builder, root)
+pub const MAX_FRAME: usize = 1 << 20;
+pub const TTL: u64 = 3600;
+
+#[derive(Debug)]
+pub enum Action {
+    Presence(PresenceUpdate),
+    Power(bool),
+    Subscribe(String),
+    Ack(String),
+    Written(i64, String, String),
+    Resend(String),
+    Synced,
 }
 
-pub(crate) fn hello(now: u64) -> Vec<u8> {
-    let (mut builder, root) = server_message(12, 28, &[23, 24, 16, 4], now);
-    let body = builder.table(4, &[], false);
-    builder.point(root + 24, body);
-    builder.finish(root)
+#[derive(Default)]
+pub struct Reply {
+    pub frame: Option<Vec<u8>>,
+    pub action: Option<Action>,
 }
 
-pub(crate) fn channel_ready(now: u64) -> Vec<u8> {
-    let (mut builder, root) = server_message(7, 24, &[19, 20, 12, 4], now);
-    let body = builder.table(12, &[8, 4], false);
-    builder.point(root + 20, body);
-    let list = builder.vector(&[0, 0, 0, 0]);
-    builder.data[list..list + 4].copy_from_slice(&1_u32.to_le_bytes());
-    builder.point(body + 4, list);
-    let item = builder.table(12, &[8, 4], false);
-    builder.point(list + 4, item);
-    let mut bytes = [0_u8; 20];
-    let _ = SysRng.try_fill_bytes(&mut bytes);
-    let token = builder.vector(&bytes);
-    builder.point(item + 4, token);
-    let label = builder.string("c-storage.summary");
-    builder.point(item + 8, label);
-    let name = builder.string("c-storage");
-    builder.point(body + 8, name);
-    builder.finish(root)
-}
-
-pub(crate) fn subscribed(now: u64) -> Vec<u8> {
-    let (mut builder, root) = server_message(6, 24, &[19, 20, 12, 4], now);
-    let body = builder.table(8, &[4], false);
-    builder.point(root + 20, body);
-    let empty = builder.vector(&[]);
-    builder.point(body + 4, empty);
-    builder.finish(root)
-}
-
-pub(crate) fn acknowledged(now: u64, user_id: &str, device_id: &str) -> Vec<u8> {
-    let (mut builder, root) = server_message(9, 28, &[23, 24, 16, 4], now);
-    builder.data.extend_from_slice(&[0, 0]);
-    let body = builder.table(8, &[4], false);
-    builder.point(root + 24, body);
-    let name = builder.string(&format!("{user_id}/{device_id}"));
-    builder.point(body + 4, name);
-    builder.finish(root)
-}
-
-pub(crate) fn heartbeat(now: u64) -> Vec<u8> {
-    let (mut builder, root) = server_message(16, 24, &[19, 20, 12, 4], now);
-    let body = builder.table(12, &[4], true);
-    builder.put_u64(body + 4, now * 1000);
-    builder.point(root + 20, body);
-    builder.finish(root)
-}
-
-pub(crate) fn notification(
-    now: u64,
-    event_id: &str,
-    event: &Value,
-    penne_id: &str,
-    account_id: &str,
-    recipient_id: &str,
-) -> Vec<u8> {
-    let (mut builder, root) = server_message(4, 32, &[27, 28, 20, 12, 4], now);
-    builder.put_u64(root + 4, now + 7200);
-    let body = builder.table(8, &[4], false);
-    builder.point(root + 28, body);
-    let list = builder.vector(&[0; 4]);
-    builder.put_u32(list, 1);
-    builder.point(body + 4, list);
-    let item = builder.table(12, &[7, 8], false);
-    builder.data[item + 7] = 1;
-    builder.point(list + 4, item);
-    let message = builder.table(32, &[28, 26, 20, 0, 16, 0, 12, 4], true);
-    builder.data[message + 26] = 1;
-    builder.put_u64(message + 4, now + 7200);
-    builder.point(item + 8, message);
-    let id = builder.string(event_id);
-    builder.point(message + 28, id);
-    let data = builder.string(&event.to_string());
-    builder.point(message + 16, data);
-    let empty = builder.string("");
-    builder.point(message + 12, empty);
-    let destination = builder.table(28, &[24, 20, 16, 12, 8, 4], false);
-    builder.point(message + 20, destination);
-    for (field, value) in [
-        (24, penne_id),
-        (20, "nsa.friends,0x010000000000000e,0x040000000000000e"),
-        (16, account_id),
-        (12, recipient_id),
-        (8, ""),
-        (4, ""),
-    ] {
-        let string = builder.string(value);
-        builder.point(destination + field, string);
+impl Message<'_> {
+    fn field(&self, table: usize, i: usize) -> Option<usize> {
+        table_field(self.data, table, i)
     }
-    builder.finish(root)
+    fn child(&self, table: usize, i: usize) -> Option<usize> {
+        follow(self.data, self.field(table, i)?)
+    }
+    fn string(&self, table: usize, i: usize) -> Option<String> {
+        read_string(self.data, self.field(table, i)?)
+    }
+    fn first_entry(&self, body: usize) -> Option<usize> {
+        let vector = self.child(body, 0)?;
+        if read_u32(self.data, vector)? == 0 {
+            return None;
+        }
+        self.child(follow(self.data, vector + 4)?, 1)
+    }
+    fn u64(&self, table: usize, i: usize) -> Option<u64> {
+        let pos = self.field(table, i)?;
+        Some(u64::from_le_bytes(
+            self.data.get(pos..pos + 8)?.try_into().ok()?,
+        ))
+    }
+
+    pub fn dispatch(&self, now: u64) -> Option<Reply> {
+        let mut reply = Reply::default();
+        let kind = self.kind()?;
+        if kind == 8 {
+            reply.action = Some(Action::Synced);
+            return Some(reply);
+        }
+        let body = self.child(self.root, 1)?;
+        match kind {
+            4 | 5 => {
+                let name = self.string(self.first_entry(body)?, 0)?;
+                if !name.is_empty() {
+                    reply.frame = Some(ack(&name));
+                }
+            }
+            6 => {
+                let count = self
+                    .field(self.root, 2)
+                    .and_then(|p| read_u32(self.data, p))
+                    .unwrap_or_default();
+                reply.frame = Some(sync(None, count, now));
+            }
+            7 => reply.frame = Some(sync(Some(&self.string(body, 0)?), 0, now)),
+            9 => reply.action = Some(Action::Ack(self.string(body, 0)?)),
+            14 => {
+                let state = self
+                    .field(body, 0)
+                    .and_then(|p| read_u16(self.data, p))
+                    .unwrap_or_default();
+                if state <= 1 {
+                    reply.action = Some(Action::Power(state == 1));
+                }
+            }
+            16 => reply.frame = Some(pong(self.u64(body, 0).unwrap_or_default())),
+            23 => {
+                let topic = [3, 2, 1]
+                    .into_iter()
+                    .filter_map(|i| self.string(body, i))
+                    .find(|s| !s.is_empty())?;
+                reply.frame = Some(ack("topic.subscription"));
+                reply.action = Some(Action::Subscribe(topic.to_ascii_lowercase()));
+            }
+            26 => reply.action = Some(Action::Resend(self.string(body, 0)?)),
+            27 => {
+                let device_account_id = self.string(body, 0)?;
+                let user_id = self.string(body, 1)?;
+                if user_id.is_empty() || device_account_id.is_empty() {
+                    return None;
+                }
+                reply.frame = Some(ack(&format!("{user_id}/{device_account_id}")));
+                if let Some(detail) = self.child(body, 2) {
+                    let state = match self
+                        .field(detail, 0)
+                        .and_then(|i| self.data.get(i))
+                        .copied()
+                        .unwrap_or_default()
+                    {
+                        0 => "OFFLINE",
+                        2 => "ONLINE",
+                        3 => "PLAYING",
+                        _ => "INACTIVE",
+                    };
+                    let extras = self
+                        .string(detail, 1)
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    reply.action = Some(Action::Presence(PresenceUpdate {
+                        device_account_id,
+                        user_id,
+                        state: state.into(),
+                        extras,
+                    }));
+                }
+            }
+            _ => return None,
+        }
+        Some(reply)
+    }
+}
+
+fn control(kind: u8) -> (Builder, usize) {
+    let mut b = Builder::new();
+    let root = b.table(12, &[7, 8], false);
+    b.data[root + 7] = kind;
+    (b, root)
+}
+pub fn hello() -> Vec<u8> {
+    let (mut b, root) = control(12);
+    let body = b.table(8, &[4], false);
+    b.point(root + 8, body);
+    b.finish(root)
+}
+fn ack(name: &str) -> Vec<u8> {
+    let (mut b, root) = control(9);
+    let body = b.table(8, &[4], false);
+    b.point(root + 8, body);
+    let text = b.string(name);
+    b.point(body + 4, text);
+    b.finish(root)
+}
+fn pong(echo: u64) -> Vec<u8> {
+    let (mut b, root) = control(17);
+    let body = b.table(12, &[4], true);
+    b.point(root + 8, body);
+    b.put_u64(body + 4, echo);
+    b.finish(root)
+}
+fn timed(kind: u8, now: u64) -> (Builder, usize) {
+    let mut b = Builder::new();
+    let root = b.table(32, &[7, 8, 12, 16, 24], false);
+    debug_assert_eq!(root % 8, 0);
+    b.data[root + 7] = kind;
+    b.put_u64(root + 16, now);
+    b.put_u64(root + 24, now + TTL);
+    (b, root)
+}
+fn sync(namespace: Option<&str>, count: u32, now: u64) -> Vec<u8> {
+    let (mut b, root) = timed(if namespace.is_some() { 7 } else { 6 }, now);
+    b.put_u32(root + 12, count);
+    let body = if let Some(ns) = namespace {
+        let body = b.table(12, &[4, 8], false);
+        let name = b.string(ns);
+        b.point(body + 4, name);
+        body
+    } else {
+        b.table(8, &[4], false)
+    };
+    b.point(root + 8, body);
+    let empty = b.vector(&[]);
+    b.point(body + if namespace.is_some() { 8 } else { 4 }, empty);
+    b.finish(root)
+}
+
+pub fn notification(now: u64, kind: &str, event: &Value, account_id: &str) -> Option<Vec<u8>> {
+    let receiver =
+        std::env::var("MYSTIKO_PENNE_RECEIVER").unwrap_or_else(|_| "0x010000000000000e".into());
+    message(now, kind, &event.to_string(), account_id, &receiver)
+}
+pub fn message(
+    now: u64,
+    kind: &str,
+    json: &str,
+    account_id: &str,
+    receiver: &str,
+) -> Option<Vec<u8>> {
+    if receiver.len() > 4095 || kind.len() > 47 || json.len() > 4095 {
+        return None;
+    }
+    let (mut b, root) = timed(4, now);
+    let tag = b.string("NX");
+    b.point(root + 12, tag);
+    let body = b.table(12, &[4, 8], false);
+    b.point(root + 8, body);
+    b.data[body + 8] = 1;
+    let list = b.vector(&[0; 4]);
+    b.put_u32(list, 1);
+    b.point(body + 4, list);
+    let entry = b.table(12, &[7, 8], false);
+    b.data[entry + 7] = 1;
+    b.point(list + 4, entry);
+    let msg = b.table(20, &[4, 8, 12, 0, 16], false);
+    b.point(entry + 8, msg);
+    b.data[msg + 8] = 1;
+    let name = b.string(kind);
+    b.point(msg + 4, name);
+    let data = b.string(json);
+    b.point(msg + 16, data);
+    let meta = b.table(16, &[0, 4, 8, 0, 12], false);
+    b.point(msg + 12, meta);
+    for (offset, s) in [(4, receiver), (8, account_id), (12, "")] {
+        let ptr = b.string(s);
+        b.point(meta + offset, ptr);
+    }
+    Some(b.finish(root))
 }

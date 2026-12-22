@@ -55,10 +55,17 @@ pub(crate) async fn baas_login(
             }
         };
         let moved = sqlx::query(
-            "WITH moved AS (DELETE FROM console_pending_devices WHERE id = $1 RETURNING id,password_hash) INSERT INTO console_devices (id,pid,password_hash) SELECT id,$2,password_hash FROM moved",
+            "WITH moved AS (
+                DELETE FROM console_pending_devices WHERE id=$1 RETURNING id,password_hash,baas_user_id
+            ), linked AS (
+                UPDATE penne_links SET baas_user_id=$3 FROM moved
+                WHERE penne_links.baas_user_id=moved.baas_user_id
+            )
+            INSERT INTO console_devices(id,pid,password_hash) SELECT id,$2,password_hash FROM moved",
         )
         .bind(did)
         .bind(identity.pid)
+        .bind(&identity.baas_user_id)
         .execute(&mut *transaction)
         .await;
         if !matches!(moved, Ok(ref result) if result.rows_affected() == 1) {

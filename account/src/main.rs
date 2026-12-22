@@ -729,7 +729,8 @@ async fn accept_friend_request(
             "friend request not found",
         );
     }
-    if sqlx::query("INSERT INTO friendships (pid_low, pid_high) VALUES (LEAST($1,$2), GREATEST($1,$2)) ON CONFLICT DO NOTHING")
+    if sqlx::query("WITH added AS (INSERT INTO friendships(pid_low,pid_high) VALUES(LEAST($1,$2),GREATEST($1,$2)) ON CONFLICT DO NOTHING RETURNING 1)
+        INSERT INTO penne_outbox(recipient_pid,source_pid,kind) SELECT $1,$2,'friend_request_authorized' FROM added")
         .bind(*sender_pid).bind(account.pid).execute(&mut *tx).await.is_err()
     {
         return error(actix_web::http::StatusCode::INTERNAL_SERVER_ERROR, "database unavailable");
@@ -1029,6 +1030,7 @@ async fn main() -> std::io::Result<()> {
             .service(send_friend_request)
             .service(list_friend_requests)
             .service(accept_friend_request)
+            .service(console::routes::penne::delivery::handle)
             .service(console::issue_ryujinx_id_token)
             .service(validate_identity)
             .service(validate_nex)

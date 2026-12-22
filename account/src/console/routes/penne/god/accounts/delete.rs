@@ -59,11 +59,17 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
             _ => {}
         }
-        if sqlx::query("DELETE FROM penne_links WHERE account_id = $1 AND device_subject = $2")
-            .bind(account_id)
-            .bind(device_subject)
-            .execute(db)
-            .await
+        let fields: Value = serde_json::from_slice(ctx.body).unwrap_or_default();
+        let id = fields["id"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .or_else(|| fields["penne_id"].as_str());
+        if sqlx::query("WITH retired AS (
+            UPDATE penne_registrations SET revoked_at=now() WHERE device_subject=$2 AND revoked_at IS NULL
+            AND penne_id=coalesce($3,(SELECT penne_id FROM penne_links WHERE account_id=$1 AND device_subject=$2)))
+            DELETE FROM penne_links WHERE account_id=$1 AND device_subject=$2 AND penne_id IS NULL")
+            .bind(account_id).bind(device_subject).bind(id)
+            .execute(db).await
             .is_err()
         {
             return Some(json_error(
