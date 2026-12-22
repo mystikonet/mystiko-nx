@@ -38,7 +38,7 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "dauth public key not configured",
             ));
         }
-        let Some(subject) = device_bearer(request)
+        let Some(subject) = crate::console::routes::penne::device_token(request)
             .and_then(|token| console.verify_dauth_device(token))
             .and_then(|c| c["sub"].as_str().map(str::to_owned))
         else {

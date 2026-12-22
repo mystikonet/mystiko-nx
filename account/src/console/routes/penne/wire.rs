@@ -16,7 +16,7 @@ pub(crate) struct Message<'a> {
 impl<'a> Message<'a> {
     pub(crate) fn parse(data: &'a [u8]) -> Option<Self> {
         let root = read_u32(data, 0)? as usize;
-        table_field(data, root, 0)?;
+        read_u32(data, root)?;
         Some(Self { data, root })
     }
 
@@ -44,12 +44,18 @@ fn follow(data: &[u8], pos: usize) -> Option<usize> {
         .filter(|next| *next < data.len())
 }
 
-fn table_field(data: &[u8], table: usize, index: usize) -> Option<usize> {
+fn vtable(data: &[u8], table: usize) -> Option<(usize, usize)> {
     let distance = read_u32(data, table)? as i32;
     let vtable = table.checked_add_signed(-(distance as isize))?;
     let length = read_u16(data, vtable)? as usize;
+    let end = vtable.checked_add(length)?;
+    (length >= 4 && end <= data.len()).then_some((vtable, end))
+}
+
+fn table_field(data: &[u8], table: usize, index: usize) -> Option<usize> {
+    let (vtable, end) = vtable(data, table)?;
     let entry = vtable.checked_add(4 + index.checked_mul(2)?)?;
-    if entry.checked_add(2)? > vtable.checked_add(length)? {
+    if entry.checked_add(2)? > end {
         return None;
     }
     let offset = read_u16(data, entry)? as usize;
@@ -64,79 +70,97 @@ fn read_string(data: &[u8], field: usize) -> Option<String> {
     Some(std::str::from_utf8(data.get(start..end)?).ok()?.to_owned())
 }
 
+#[derive(Default)]
 struct Builder {
     data: Vec<u8>,
+    alignment: usize,
 }
 
+enum Field {
+    Skip,
+    Byte(u8),
+    Short(u16),
+    Word(u32),
+    Long(u64),
+    Offset(usize),
+}
+use Field::*;
+
 impl Builder {
-    fn new() -> Self {
-        Self { data: vec![0; 8] }
+    fn prep(&mut self, width: usize, extra: usize) {
+        self.alignment = self.alignment.max(width);
+        let len = self.data.len() + extra;
+        self.data.resize(len.next_multiple_of(width) - extra, 0);
     }
 
-    fn align(&mut self, alignment: usize, remainder: usize) {
-        while self.data.len() % alignment != remainder {
-            self.data.push(0);
-        }
+    fn push<const N: usize>(&mut self, bytes: [u8; N]) {
+        self.data.extend(bytes.into_iter().rev());
     }
 
-    fn table(&mut self, object_size: u16, fields: &[u16], root_time: bool) -> usize {
-        self.align(2, 0);
-        let vtable = self.data.len();
-        self.data
-            .extend_from_slice(&(4 + fields.len() as u16 * 2).to_le_bytes());
-        self.data.extend_from_slice(&object_size.to_le_bytes());
-        for field in fields {
-            self.data.extend_from_slice(&field.to_le_bytes());
-        }
-        if root_time {
-            self.align(8, 4);
-        } else {
-            self.align(4, 0);
-        }
-        let table = self.data.len();
-        self.data.resize(table + object_size as usize, 0);
-        self.put_u32(table, (table - vtable) as u32);
-        table
+    fn reference(&mut self, target: usize) {
+        self.push(((self.data.len() + 4 - target) as u32).to_le_bytes());
     }
 
-    fn put_u32(&mut self, pos: usize, value: u32) {
-        self.data[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_u64(&mut self, pos: usize, value: u64) {
-        self.data[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn point(&mut self, field: usize, target: usize) {
-        self.put_u32(field, (target - field) as u32);
-    }
-
-    fn string(&mut self, value: &str) -> usize {
-        self.align(4, 0);
-        let pos = self.data.len();
-        self.data
-            .extend_from_slice(&(value.len() as u32).to_le_bytes());
-        self.data.extend_from_slice(value.as_bytes());
+    fn string(&mut self, text: &str) -> usize {
+        self.prep(4, text.len() + 1);
         self.data.push(0);
-        pos
+        self.data.extend(text.bytes().rev());
+        self.push((text.len() as u32).to_le_bytes());
+        self.data.len()
     }
 
-    fn vector(&mut self, value: &[u8]) -> usize {
-        self.align(4, 0);
-        let pos = self.data.len();
-        self.data
-            .extend_from_slice(&(value.len() as u32).to_le_bytes());
-        self.data.extend_from_slice(value);
-        pos
+    fn vector(&mut self, items: &[usize]) -> usize {
+        self.prep(4, 0);
+        for &item in items.iter().rev() {
+            self.reference(item);
+        }
+        self.push((items.len() as u32).to_le_bytes());
+        self.data.len()
+    }
+
+    fn table<const N: usize>(&mut self, fields: [Field; N]) -> usize {
+        let mut offsets = [0; N];
+        let mut low = None;
+        for (i, field) in fields.into_iter().enumerate().rev() {
+            let width = match field {
+                Skip => continue,
+                Byte(_) => 1,
+                Short(_) => 2,
+                Word(_) | Offset(_) => 4,
+                Long(_) => 8,
+            };
+            self.prep(width, 0);
+            low.get_or_insert(self.data.len());
+            match field {
+                Skip => unreachable!(),
+                Byte(v) => self.data.push(v),
+                Short(v) => self.push(v.to_le_bytes()),
+                Word(v) => self.push(v.to_le_bytes()),
+                Long(v) => self.push(v.to_le_bytes()),
+                Offset(v) => self.reference(v),
+            }
+            offsets[i] = self.data.len();
+        }
+        debug_assert_ne!(offsets[N - 1], 0);
+        let vlen = 4 + 2 * N;
+        self.prep(4, 0);
+        self.push((vlen as u32).to_le_bytes());
+        let start = self.data.len();
+        for offset in offsets.into_iter().rev() {
+            let relative = if offset == 0 { 0 } else { start - offset };
+            self.push((relative as u16).to_le_bytes());
+        }
+        self.push(((start - low.unwrap()) as u16).to_le_bytes());
+        self.push((vlen as u16).to_le_bytes());
+        start
     }
 
     fn finish(mut self, root: usize) -> Vec<u8> {
-        self.put_u32(0, root as u32);
-        self.align(8, 0);
-        let mut output = Vec::with_capacity(self.data.len() + 4);
-        output.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
-        output.extend_from_slice(&self.data);
-        output
+        self.prep(self.alignment, 4);
+        self.reference(root);
+        self.push((self.data.len() as u32).to_le_bytes());
+        self.data.reverse();
+        self.data
     }
 }
 
@@ -184,11 +208,19 @@ impl Message<'_> {
         ))
     }
 
-    pub fn dispatch(&self, now: u64) -> Option<Reply> {
+    pub fn dispatch(&self, now: u64, reconcile: bool) -> Option<Reply> {
         let mut reply = Reply::default();
         let kind = self.kind()?;
         if kind == 8 {
             reply.action = Some(Action::Synced);
+            return Some(reply);
+        }
+        if kind == 16 {
+            let echo = self
+                .child(self.root, 1)
+                .and_then(|body| self.u64(body, 0))
+                .unwrap_or_default();
+            reply.frame = Some(pong(echo));
             return Some(reply);
         }
         let body = self.child(self.root, 1)?;
@@ -206,18 +238,21 @@ impl Message<'_> {
                     .unwrap_or_default();
                 reply.frame = Some(sync(None, count, now));
             }
-            7 => reply.frame = Some(sync(Some(&self.string(body, 0)?), 0, now)),
+            7 if reconcile => reply.frame = Some(sync(Some(&self.string(body, 0)?), 0, now)),
             9 => reply.action = Some(Action::Ack(self.string(body, 0)?)),
             14 => {
+                vtable(self.data, body)?;
                 let state = self
                     .field(body, 0)
                     .and_then(|p| read_u16(self.data, p))
                     .unwrap_or_default();
-                if state <= 1 {
-                    reply.action = Some(Action::Power(state == 1));
+                if state > 1 {
+                    return None;
                 }
+                reply.frame = Some(ack(if state == 1 { "Sleep" } else { "Awake" }));
+                reply.action = Some(Action::Power(state == 1));
             }
-            16 => reply.frame = Some(pong(self.u64(body, 0).unwrap_or_default())),
+
             23 => {
                 let topic = [3, 2, 1]
                     .into_iter()
@@ -265,62 +300,44 @@ impl Message<'_> {
     }
 }
 
-fn control(kind: u8) -> (Builder, usize) {
-    let mut b = Builder::new();
-    let root = b.table(12, &[7, 8], false);
-    b.data[root + 7] = kind;
-    (b, root)
+fn control(kind: u8, payload: impl FnOnce(&mut Builder) -> Field) -> Vec<u8> {
+    let mut b = Builder::default();
+    let value = payload(&mut b);
+    let body = b.table([value]);
+    let root = b.table([Byte(kind), Offset(body)]);
+    b.finish(root)
 }
 pub fn hello() -> Vec<u8> {
-    let (mut b, root) = control(12);
-    let body = b.table(8, &[4], false);
-    b.point(root + 8, body);
-    b.finish(root)
+    control(12, |_| Byte(0))
 }
 fn ack(name: &str) -> Vec<u8> {
-    let (mut b, root) = control(9);
-    let body = b.table(8, &[4], false);
-    b.point(root + 8, body);
-    let text = b.string(name);
-    b.point(body + 4, text);
-    b.finish(root)
+    control(9, |b| Offset(b.string(name)))
 }
 fn pong(echo: u64) -> Vec<u8> {
-    let (mut b, root) = control(17);
-    let body = b.table(12, &[4], true);
-    b.point(root + 8, body);
-    b.put_u64(body + 4, echo);
-    b.finish(root)
+    control(17, |_| Long(echo))
 }
-fn timed(kind: u8, now: u64) -> (Builder, usize) {
-    let mut b = Builder::new();
-    let root = b.table(32, &[7, 8, 12, 16, 24], false);
-    debug_assert_eq!(root % 8, 0);
-    b.data[root + 7] = kind;
-    b.put_u64(root + 16, now);
-    b.put_u64(root + 24, now + TTL);
-    (b, root)
+fn timed(mut b: Builder, kind: u8, body: usize, tag: Field, now: u64) -> Vec<u8> {
+    let root = b.table([Byte(kind), Offset(body), tag, Long(now), Long(now + TTL)]);
+    b.finish(root)
 }
 fn sync(namespace: Option<&str>, count: u32, now: u64) -> Vec<u8> {
-    let (mut b, root) = timed(if namespace.is_some() { 7 } else { 6 }, now);
-    b.put_u32(root + 12, count);
-    let body = if let Some(ns) = namespace {
-        let body = b.table(12, &[4, 8], false);
-        let name = b.string(ns);
-        b.point(body + 4, name);
-        body
-    } else {
-        b.table(8, &[4], false)
-    };
-    b.point(root + 8, body);
+    let mut b = Builder::default();
     let empty = b.vector(&[]);
-    b.point(body + if namespace.is_some() { 8 } else { 4 }, empty);
-    b.finish(root)
+    let (kind, body) = if let Some(ns) = namespace {
+        let name = b.string(ns);
+        (7, b.table([Offset(name), Offset(empty)]))
+    } else {
+        (6, b.table([Offset(empty)]))
+    };
+    timed(b, kind, body, Word(count), now)
 }
 
 pub fn notification(now: u64, kind: &str, event: &Value, account_id: &str) -> Option<Vec<u8>> {
-    let receiver =
-        std::env::var("MYSTIKO_PENNE_RECEIVER").unwrap_or_else(|_| "0x010000000000000e".into());
+    let receiver = ["MYSTIKO_PENNE_RECEIVER", "NX_PENNE_RECEIVER"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| "0x010000000000000e".into());
     message(now, kind, &event.to_string(), account_id, &receiver)
 }
 pub fn message(
@@ -333,30 +350,17 @@ pub fn message(
     if receiver.len() > 4095 || kind.len() > 47 || json.len() > 4095 {
         return None;
     }
-    let (mut b, root) = timed(4, now);
-    let tag = b.string("NX");
-    b.point(root + 12, tag);
-    let body = b.table(12, &[4, 8], false);
-    b.point(root + 8, body);
-    b.data[body + 8] = 1;
-    let list = b.vector(&[0; 4]);
-    b.put_u32(list, 1);
-    b.point(body + 4, list);
-    let entry = b.table(12, &[7, 8], false);
-    b.data[entry + 7] = 1;
-    b.point(list + 4, entry);
-    let msg = b.table(20, &[4, 8, 12, 0, 16], false);
-    b.point(entry + 8, msg);
-    b.data[msg + 8] = 1;
+    let mut b = Builder::default();
+    let receiver = b.string(receiver);
+    let account = b.string(account_id);
+    let tag = b.string("");
+    let meta = b.table([Skip, Offset(receiver), Offset(account), Skip, Offset(tag)]);
     let name = b.string(kind);
-    b.point(msg + 4, name);
     let data = b.string(json);
-    b.point(msg + 16, data);
-    let meta = b.table(16, &[0, 4, 8, 0, 12], false);
-    b.point(msg + 12, meta);
-    for (offset, s) in [(4, receiver), (8, account_id), (12, "")] {
-        let ptr = b.string(s);
-        b.point(meta + offset, ptr);
-    }
-    Some(b.finish(root))
+    let msg = b.table([Offset(name), Short(1), Offset(meta), Skip, Offset(data)]);
+    let entry = b.table([Byte(1), Offset(msg)]);
+    let list = b.vector(&[entry]);
+    let body = b.table([Offset(list), Byte(1)]);
+    let tag = b.string("NX");
+    Some(timed(b, 4, body, Offset(tag), now))
 }

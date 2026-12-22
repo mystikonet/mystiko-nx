@@ -11,6 +11,7 @@ pub(crate) async fn route(
     let hostname = host(&request);
     let penne_route = hostname.contains(".penne.") || request.path().contains("penne_id");
     if penne_route {
+        super::penne::log_diagnostics(&request);
         eprintln!(
             "penne-dispatch request host={:?} method={} path={:?} body_bytes={} authorization_present={} device_authorization_present={}",
             hostname,

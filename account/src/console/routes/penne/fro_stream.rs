@@ -386,7 +386,11 @@ impl FroSession {
                     if let Err(e)=self.dispatch_due().await{eprintln!("Penne delivery failed: {e}");}
                 }
                 _=heartbeat.tick()=>{
-                    if ticket(&self.db,&self.ticket_hash).await.ok().flatten().is_none(){break}
+                    match ticket(&self.db,&self.ticket_hash,None).await {
+                        Ok(Ticket::Valid(..))=>{},
+                        Ok(Ticket::Invalid|Ticket::Forbidden)=>{eprintln!("penne-fro worker session={} reason=ticket_invalid",self.session_id);break},
+                        Err(_)=>{eprintln!("penne-fro worker session={} reason=ticket_lookup_failed",self.session_id);break},
+                    }
                     if !self.asleep{self.refresh_presence().await;}
                 }
             }
@@ -396,18 +400,46 @@ impl FroSession {
     }
 }
 
-async fn ticket(db: &PgPool, hash: &[u8]) -> sqlx::Result<Option<(String, String)>> {
-    sqlx::query_as(
-        "SELECT t.penne_id,t.device_subject FROM penne_tickets t
-        JOIN penne_registrations r USING(penne_id,device_subject)
-        LEFT JOIN console_profiles p ON p.baas_user_id=t.baas_user_id
-        WHERE t.ticket_hash=$1 AND t.expires_at>now() AND r.revoked_at IS NULL
-        AND NOT EXISTS(SELECT FROM account_bans WHERE pid=p.pid)
-        AND NOT EXISTS(SELECT FROM accounts WHERE pid=p.pid AND disabled) LIMIT 1",
+#[derive(Debug, PartialEq)]
+enum Ticket {
+    Valid(String, String),
+    Invalid,
+    Forbidden,
+}
+
+async fn ticket(db: &PgPool, hash: &[u8], client_device_id: Option<&str>) -> sqlx::Result<Ticket> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT t.penne_id,t.device_subject,
+            CASE WHEN t.expires_at<=now() THEN 'expired'
+                 WHEN r.penne_id IS NULL THEN 'missing_registration'
+                 WHEN r.revoked_at IS NOT NULL THEN 'revoked'
+                 WHEN r.device_subject<>t.device_subject THEN 'device_mismatch'
+                 WHEN t.client_device_id<>$2 THEN 'client_device_mismatch'
+                 WHEN EXISTS(SELECT FROM account_bans WHERE pid=p.pid) THEN 'banned'
+                 WHEN EXISTS(SELECT FROM accounts WHERE pid=p.pid AND disabled) THEN 'disabled'
+                 ELSE 'valid' END
+         FROM penne_tickets t
+         LEFT JOIN penne_registrations r USING(penne_id)
+         LEFT JOIN console_profiles p ON p.baas_user_id=t.baas_user_id
+         WHERE t.ticket_hash=$1",
     )
     .bind(hash)
+    .bind(client_device_id)
     .fetch_optional(db)
-    .await
+    .await?;
+    match row {
+        Some((id, subject, reason)) if reason == "valid" => Ok(Ticket::Valid(id, subject)),
+        invalid => {
+            let reason = invalid
+                .as_ref()
+                .map_or("unknown_ticket", |(_, _, reason)| reason.as_str());
+            eprintln!("penne-fro rejected ticket reason={reason}");
+            Ok(match reason {
+                "banned" | "disabled" => Ticket::Forbidden,
+                _ => Ticket::Invalid,
+            })
+        }
+    }
 }
 
 struct Frontline {
@@ -415,12 +447,95 @@ struct Frontline {
     buffer: web::BytesMut,
     controls: mpsc::Sender<Action>,
     deliveries: mpsc::Receiver<Outbound>,
-    duplex: bool,
+    session_id: Uuid,
+    started: std::time::Instant,
+    rx: u64,
+    tx: u64,
+    reason: &'static str,
+    reconcile: bool,
     eof: bool,
     opened: bool,
 }
 
+fn frame_name(kind: u8) -> &'static str {
+    match kind {
+        4 => "PutRecord",
+        5 => "DeleteRecord",
+        6 => "RootHash",
+        7 => "LeafHash",
+        8 => "SyncComplete",
+        9 => "Ack",
+        12 => "HandoverResult",
+        14 => "PowerState",
+        16 => "Ping",
+        17 => "Pong",
+        20 => "Idle",
+        23 => "SubscribeTopic",
+        26 => "ResendRequest",
+        27 => "DAPresence",
+        28 => "SubscriptionListRequest",
+        32 => "Hi",
+        _ => "Unknown",
+    }
+}
+
+impl Drop for Frontline {
+    fn drop(&mut self) {
+        eprintln!(
+            "penne-fro close session={} reason={} elapsed_ms={} rx={} tx={} uplink_eof={} buffered={}",
+            self.session_id,
+            self.reason,
+            self.started.elapsed().as_millis(),
+            self.rx,
+            self.tx,
+            self.eof,
+            self.buffer.len()
+        );
+    }
+}
+
 impl Frontline {
+    fn new(
+        payload: web::Payload,
+        controls: mpsc::Sender<Action>,
+        deliveries: mpsc::Receiver<Outbound>,
+        session_id: Uuid,
+        reconcile: bool,
+    ) -> Self {
+        Self {
+            payload,
+            buffer: web::BytesMut::new(),
+            controls,
+            deliveries,
+            session_id,
+            reconcile,
+            started: std::time::Instant::now(),
+            rx: 0,
+            tx: 0,
+            reason: "response_dropped",
+            eof: false,
+            opened: false,
+        }
+    }
+
+    fn stop(&mut self, reason: &'static str) -> Option<Vec<u8>> {
+        self.reason = reason;
+        None
+    }
+
+    fn enqueue(&mut self, action: Action) -> Option<()> {
+        match self.controls.try_send(action) {
+            Ok(()) => Some(()),
+            Err(err) => {
+                self.reason = match err {
+                    mpsc::error::TrySendError::Full(_) => "control_queue_full",
+                    mpsc::error::TrySendError::Closed(_) => "worker_closed",
+                };
+                None
+            }
+        }
+    }
+
     async fn next(&mut self) -> Option<Vec<u8>> {
         if !self.opened {
             self.opened = true;
@@ -430,17 +545,35 @@ impl Frontline {
             if self.buffer.len() >= 4 {
                 let size = u32::from_le_bytes(self.buffer[..4].try_into().ok()?) as usize;
                 if size > wire::MAX_FRAME {
-                    return None;
+                    return self.stop("oversize_frame");
                 }
                 if self.buffer.len() >= size + 4 {
                     let bytes = self.buffer.split_to(size + 4);
-                    let Some(reply) = wire::Message::parse(&bytes[4..])
-                        .and_then(|m| m.dispatch(Utc::now().timestamp() as u64))
-                    else {
-                        continue;
+                    let Some(msg) = wire::Message::parse(&bytes[4..]) else {
+                        return self.stop("invalid_envelope");
                     };
+                    let kind = msg.kind().unwrap_or_default();
+                    self.rx += 1;
+                    let reply = msg.dispatch(Utc::now().timestamp() as u64, self.reconcile);
+                    let status = match &reply {
+                        Some(r) => match &r.action {
+                            Some(Action::Power(true)) => "sleep",
+                            Some(Action::Power(false)) => "awake",
+                            _ => "handled",
+                        },
+                        None if kind == 7 && !self.reconcile => "reconciliation_off",
+                        None if matches!(kind, 20 | 28 | 32) => "no_reply",
+                        None => "ignored",
+                    };
+                    eprintln!(
+                        "penne-fro rx session={} type={}({kind}) bytes={} status={status}",
+                        self.session_id,
+                        frame_name(kind),
+                        bytes.len()
+                    );
+                    let Some(reply) = reply else { continue };
                     if let Some(action) = reply.action {
-                        self.controls.try_send(action).ok()?;
+                        self.enqueue(action)?;
                     }
                     if reply.frame.is_some() {
                         return reply.frame;
@@ -452,18 +585,30 @@ impl Frontline {
                 biased;
                 chunk=self.payload.next(),if !self.eof=>match chunk{
                     Some(Ok(bytes))=>self.buffer.extend_from_slice(&bytes),
-                    Some(Err(_))=>return None,
-                    None if self.duplex || !self.buffer.is_empty()=>return None,
-                    None=>{self.eof=true;self.controls.try_send(Action::Synced).ok()?;}
+                    Some(Err(_))=>return self.stop("payload_error"),
+                    None if !self.buffer.is_empty()=>return self.stop("truncated_frame"),
+                    None=>{
+                        self.eof=true;
+                        eprintln!("penne-fro uplink_eof session={} rx={} elapsed_ms={}",self.session_id,self.rx,self.started.elapsed().as_millis());
+                    }
                 },
                 next=self.deliveries.recv()=>{
-                    let outgoing=next?;
-                    if let Some(receipt)=outgoing.receipt{self.controls.try_send(receipt).ok()?;}
+                    let Some(outgoing)=next else {return self.stop("worker_closed")};
+                    if let Some(receipt)=outgoing.receipt{self.enqueue(receipt)?;}
                     return Some(outgoing.frame)
                 },
             }
         }
     }
+}
+
+fn frontline_ticket(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let token = super::bearer_value(value).unwrap_or(value);
+    (!token.is_empty()
+        && !token.contains(char::is_whitespace)
+        && !token.eq_ignore_ascii_case("bearer"))
+    .then_some(token)
 }
 
 pub(crate) async fn fro_stream(
@@ -481,19 +626,26 @@ pub(crate) async fn fro_stream(
     {
         return HttpResponse::NotFound().finish();
     }
+    super::log_diagnostics(&request);
     let Some(token) = request
         .headers()
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.strip_prefix("Bearer ").unwrap_or(v).trim())
+        .and_then(frontline_ticket)
         .filter(|v| !v.is_empty())
     else {
+        eprintln!("penne-fro rejected ticket reason=missing_or_malformed_authorization");
         return HttpResponse::Unauthorized().json(json!({"status":401,"errorCode":"credentials_required","title":"Credentials required","detail":"The frontline connection requires a login ticket","type":"https://penne.nintendo.net/errors/1.0.0/401/credentials_required"}));
     };
     let ticket_hash = token_hash(token);
-    let (penne_id,device_subject)=match ticket(&state.db,&ticket_hash).await{
-        Ok(Some(pair))=>pair,
-        Ok(None)=>return HttpResponse::Unauthorized().json(json!({"status":401,"errorCode":"invalid_credentials","title":"Invalid credentials","detail":"The login ticket is not usable","type":"https://penne.nintendo.net/errors/1.0.0/401/invalid_credentials"})),
+    let (penne_id,device_subject)=match ticket(&state.db,&ticket_hash,super::client_device_id(&request)).await{
+        Ok(Ticket::Valid(id,subject))=>(id,subject),
+        Ok(Ticket::Forbidden)=>return HttpResponse::Forbidden().json(json!({
+            "status":403,"errorCode":"forbidden","title":"Forbidden",
+            "detail":"This account cannot use the Mystiko network",
+            "type":"https://penne.nintendo.net/errors/1.0.0/403/forbidden"
+        })),
+        Ok(Ticket::Invalid)=>return HttpResponse::Unauthorized().json(json!({"status":401,"errorCode":"invalid_credentials","title":"Invalid credentials","detail":"The login ticket is not usable","type":"https://penne.nintendo.net/errors/1.0.0/401/invalid_credentials"})),
         Err(e)=>{eprintln!("Penne ticket lookup failed: {e}");return HttpResponse::ServiceUnavailable().finish()}
     };
     let asleep = request
@@ -521,21 +673,29 @@ pub(crate) async fn fro_stream(
         outgoing,
         pending: VecDeque::new(),
     };
+    let session_id = session.session_id;
+    let reconcile = std::env::var_os("NX_PENNE_RECONCILE").is_some_and(|v| !v.is_empty());
+    eprintln!(
+        "penne-fro open session={session_id} http={:?} chunked={duplex} asleep={asleep} reconcile={reconcile}",
+        request.version()
+    );
     actix_web::rt::spawn(session.run(input));
-    let stream = Frontline {
-        payload,
-        buffer: web::BytesMut::new(),
-        controls,
-        deliveries,
-        duplex,
-        eof: false,
-        opened: false,
-    };
+    let stream = Frontline::new(payload, controls, deliveries, session_id, reconcile);
     HttpResponse::Ok()
         .insert_header(("X-Accel-Buffering", "no"))
         .content_type("application/octet-stream")
         .streaming(futures_util::stream::unfold(stream, |mut s| async move {
             let frame = s.next().await?;
+            s.tx += 1;
+            let kind = wire::Message::parse(&frame[4..])
+                .and_then(|m| m.kind())
+                .unwrap_or_default();
+            eprintln!(
+                "penne-fro tx session={} type={}({kind}) bytes={}",
+                s.session_id,
+                frame_name(kind),
+                frame.len()
+            );
             Some((Ok::<_, std::io::Error>(web::Bytes::from(frame)), s))
         }))
 }

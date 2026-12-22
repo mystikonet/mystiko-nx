@@ -1045,6 +1045,7 @@ async fn main() -> std::io::Result<()> {
             .route("/", web::post().to(console::fro_stream))
             .default_service(web::to(console::route))
     })
+    .h1_allow_half_closed(false)
     .bind(listen)?
     .run()
     .await

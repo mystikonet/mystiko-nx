@@ -40,8 +40,8 @@ pub(crate) async fn try_route(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "dauth public key not configured",
             ));
         }
-        let Some(device_claims) =
-            device_bearer(&request).and_then(|token| console.verify_dauth_device(token))
+        let Some(device_claims) = crate::console::routes::penne::device_token(&request)
+            .and_then(|token| console.verify_dauth_device(token))
         else {
             eprintln!(
                 "penne-god links post rejected account_id={} reason=invalid_device_token",
